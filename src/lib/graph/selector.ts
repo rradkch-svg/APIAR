@@ -1,6 +1,12 @@
 import { dbQuery } from "../db/client";
 import { scaleDelayMs } from "../config/runtime";
-import { isPersonaOnline, type PersonaRow, type TimeSlot } from "../personas/metadata";
+import { type PersonaRow, type TimeSlot } from "../personas/metadata";
+import {
+  selectBotPostCommenters,
+  selectUserPostCommenters,
+  type SimpleEdge,
+} from "./engagement-rules";
+import { getCampusClockSnapshot } from "../time/campus-clock";
 
 export interface PersonaWithState extends PersonaRow {
   user_affinity: number;
@@ -74,8 +80,10 @@ export async function computeInitialPostEngagement(
 
 /**
  * Selects commenters realistically:
- * - On a brand-new student's post (0 followers, max affinity < 15), ONLY 1–2 curious/active students comment casually.
- * - Once you have followers/friends (or on a campus persona's own post), 3–5 commenters + C1->C2 graph drama!
+ * - Tagged personas (@handle / @id / @name) ALWAYS respond.
+ * - On user posts, untagged personas decide based on random mood + relationship + topic triggers
+ *   compared against their own personality threshold ("régua") — so not everyone responds!
+ * - On bot posts, tagged personas + 1-3 graph friends/rivals comment so new posts always have AI discussion.
  */
 export async function selectInitialCommenters(
   userId: string,
@@ -86,97 +94,85 @@ export async function selectInitialCommenters(
   const isUserPost = options?.isUserPost !== false;
   const audience = options?.audience || "campus";
 
-  const res = await dbQuery<PersonaWithState>(
-    `SELECT
-       p.*,
-       ups.affinity AS user_affinity,
-       ups.trust AS user_trust,
-       ups.romantic_tension AS user_romantic_tension,
-       ups.current_mood AS user_mood,
-       ups.relationship_stage AS user_stage,
-       ups.persona_follows_back,
-       ups.is_close_friend
-     FROM personas p
-     JOIN user_persona_state ups ON ups.persona_id = p.id
-     WHERE ups.user_id = $1
-       AND p.is_active = TRUE
-       ${options?.authorPersonaId ? "AND p.id <> $2" : ""}
-       ${isUserPost && audience === "close_friends" ? "AND ups.is_close_friend = TRUE" : ""}`,
-    options?.authorPersonaId ? [userId, options.authorPersonaId] : [userId]
-  );
+  const [res, userClockRes] = await Promise.all([
+    dbQuery<PersonaWithState & { is_close_friend?: boolean; is_rival?: boolean }>(
+      `SELECT
+         p.*,
+         ups.affinity AS user_affinity,
+         ups.trust AS user_trust,
+         ups.romantic_tension AS user_romantic_tension,
+         ups.current_mood AS user_mood,
+         ups.relationship_stage AS user_stage,
+         ups.persona_follows_back,
+         ups.is_close_friend,
+         ups.is_rival
+       FROM personas p
+       JOIN user_persona_state ups ON ups.persona_id = p.id
+       WHERE ups.user_id = $1
+         AND p.is_active = TRUE`,
+      [userId]
+    ),
+    dbQuery<{ clock_offset_minutes: number; current_day: number }>(
+      "SELECT clock_offset_minutes, current_day FROM users WHERE id = $1",
+      [userId]
+    ),
+  ]);
 
   const all = res.rows;
   if (all.length === 0) return [];
 
-  const lower = postBody.toLowerCase();
-  const maxAffinity = Math.max(0, ...all.map((p) => p.user_affinity));
-  const followerCount = all.filter((p) => p.persona_follows_back).length;
-
-  // Cold-start brand-new student: don't swarm with 5 strangers! Pick 1–2 curious/trigger-matched students.
-  if (isUserPost && maxAffinity < 15 && followerCount === 0) {
-    const scored = all
-      .map((p) => {
-        let score = isPersonaOnline(p.activity_schedule, currentSlot) ? 2 : 0;
-        const pos = p.triggers?.positive || [];
-        const neg = p.triggers?.negative || [];
-        for (const t of pos) if (lower.includes(t.toLowerCase())) score += 5;
-        for (const t of neg) if (lower.includes(t.toLowerCase())) score += 5;
-        if (["leo", "nina", "lauren", "mel", "chloe", "parker"].includes(p.id)) score += 2;
-        score += Math.random() * 1.5;
-        return { p, score };
-      })
-      .sort((a, b) => b.score - a.score);
-
-    const coldCount = scored[0] && scored[0].score >= 6 ? 2 : 1;
-    return scored.slice(0, Math.min(coldCount, scored.length)).map((x) => x.p);
-  }
-
-  const selected = new Map<string, PersonaWithState>();
-
-  // 1) Top 2 by affinity / follow-back
-  const byAffinity = [...all].sort(
-    (a, b) =>
-      (b.persona_follows_back ? 20 : 0) + b.user_affinity - ((a.persona_follows_back ? 20 : 0) + a.user_affinity)
+  const clockRow = userClockRes.rows[0];
+  const clock = getCampusClockSnapshot(
+    clockRow?.clock_offset_minutes ?? 0,
+    clockRow?.current_day ?? 1
   );
-  for (const p of byAffinity.slice(0, 2)) {
-    selected.set(p.id, p);
+
+  if (isUserPost) {
+    const picked = selectUserPostCommenters({
+      postText: postBody,
+      personas: all,
+      getState: (pid) => {
+        const found = all.find((x) => x.id === pid);
+        if (!found) return null;
+        return {
+          affinity: found.user_affinity,
+          trust: found.user_trust,
+          romantic_tension: found.user_romantic_tension,
+          current_mood: found.user_mood,
+          relationship_stage: found.user_stage,
+          persona_follows_back: found.persona_follows_back,
+          is_close_friend: found.is_close_friend,
+          is_rival: found.is_rival,
+        };
+      },
+      clockHour: clock.hour,
+      clockSlot: clock.slot,
+      audience,
+      maxUntagged: 5,
+    });
+    return picked.map((x) => x.persona);
   }
 
-  // 2) 1 with strongest text trigger match or rivalry
-  const remainingForTrigger = all.filter((p) => !selected.has(p.id));
-  const scoredTrigger = remainingForTrigger
-    .map((p) => {
-      const pos = p.triggers?.positive || [];
-      const neg = p.triggers?.negative || [];
-      let score = 0;
-      for (const t of pos) if (lower.includes(t.toLowerCase())) score += 4;
-      for (const t of neg) if (lower.includes(t.toLowerCase())) score += 6;
-      if (lower.includes(p.id) || lower.includes(p.display_name.split(" ")[0].toLowerCase())) {
-        score += 8;
-      }
-      if (p.user_stage === "rival") score += 4;
-      if (p.clique === "drama") score += 1.5;
-      return { persona: p, score };
-    })
-    .sort((a, b) => b.score - a.score);
+  // Bot post: mandatory @mentions + 1-3 graph friends/rivals
+  const author = all.find((p) => p.id === options?.authorPersonaId);
+  if (!author) return [];
 
-  if (scoredTrigger[0]) {
-    selected.set(scoredTrigger[0].persona.id, scoredTrigger[0].persona);
-  }
-
-  // 3) 1 to 2 active personas in current time slot
-  const remainingActive = all.filter(
-    (p) => !selected.has(p.id) && isPersonaOnline(p.activity_schedule, currentSlot)
+  const edgesRes = await dbQuery<SimpleEdge>(
+    `SELECT source_id, target_id, relation_type, affinity, friction, shared_lore
+     FROM persona_edges
+     WHERE source_id = $1 OR target_id = $1`,
+    [author.id]
   );
-  const pool =
-    remainingActive.length > 0 ? remainingActive : all.filter((p) => !selected.has(p.id));
-  const shuffled = [...pool].sort(() => Math.random() - 0.5);
-  const extraCount = Math.min(shuffled.length, Math.random() < 0.55 ? 2 : 1);
-  for (const p of shuffled.slice(0, extraCount)) {
-    selected.set(p.id, p);
-  }
 
-  return Array.from(selected.values()).slice(0, 5);
+  const picked = selectBotPostCommenters({
+    postText: postBody,
+    author,
+    personas: all,
+    edges: edgesRes.rows,
+    clockHour: clock.hour,
+    clockSlot: clock.slot,
+  });
+  return picked.map((x) => x.persona);
 }
 
 export async function findReplyCandidatesForCommenter(

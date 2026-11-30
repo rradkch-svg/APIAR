@@ -168,17 +168,26 @@ export async function createAutonomousBotPost(params: {
 
 /**
  * Seeds authentic 24h campus Stories (with real photorealistic photos) and DM Notes.
+ * When forceAddCount > 0 (e.g. every +6h slot), ALWAYS creates at least forceAddCount
+ * new stories — personas may repeat naturally to create multi-slide stories!
  */
-export async function refreshCampusStoriesAndNotes(user: UserRow, count = 6): Promise<void> {
-  // 1. Ensure fresh active persona Stories
+export async function refreshCampusStoriesAndNotes(
+  user: UserRow,
+  count = 6,
+  forceAddCount = 0
+): Promise<number> {
+  // 1. Ensure fresh active persona Stories (or add >= forceAddCount new stories on 6h drop)
   const activeStories = await dbQueryOne<{ count: string }>(
     `SELECT COUNT(*)::text AS count FROM stories
      WHERE user_id = $1 AND author_type = 'persona' AND expires_at > NOW()`,
     [user.id]
   );
 
-  if (Number(activeStories?.count ?? 0) < 4) {
-    // Collect currently visible feed + story photo URLs so EVERY story has a distinct photograph!
+  let storiesAdded = 0;
+  const targetToAdd =
+    forceAddCount > 0 ? forceAddCount : Number(activeStories?.count ?? 0) < 5 ? Math.max(5, count) : 0;
+
+  if (targetToAdd > 0) {
     const usedRes = await dbQuery<{ url: string }>(
       `SELECT image_url AS url FROM posts WHERE user_id = $1 AND image_url IS NOT NULL
        UNION
@@ -187,12 +196,22 @@ export async function refreshCampusStoriesAndNotes(user: UserRow, count = 6): Pr
     );
     const usedUrls = usedRes.rows.map((r) => r.url);
 
-    const personas = await dbQuery<PersonaRow>(
-      `SELECT * FROM personas WHERE is_active = TRUE ORDER BY RANDOM() LIMIT $1`,
-      [count]
+    const allPersonasRes = await dbQuery<PersonaRow>(
+      `SELECT * FROM personas WHERE is_active = TRUE ORDER BY RANDOM()`
     );
+    const allPersonas = allPersonasRes.rows;
+    const chosenPersonas: PersonaRow[] = [];
+    for (let i = 0; i < targetToAdd && allPersonas.length > 0; i++) {
+      // Allow occasional repeat persona (~25%) so someone can post multiple story slides naturally
+      if (chosenPersonas.length > 0 && Math.random() < 0.25) {
+        chosenPersonas.push(chosenPersonas[Math.floor(Math.random() * chosenPersonas.length)]);
+      } else {
+        chosenPersonas.push(allPersonas[i % allPersonas.length]);
+      }
+    }
+
     const storyDrafts = await Promise.all(
-      personas.rows.map(async (p) => ({
+      chosenPersonas.map(async (p) => ({
         persona: p,
         draft: await generateBotStory({ persona: p, user }),
       }))
@@ -210,6 +229,7 @@ export async function refreshCampusStoriesAndNotes(user: UserRow, count = 6): Pr
          VALUES ($1, 'persona', $2, $3, $4, 'campus')`,
         [user.id, p.id, photo.imageUrl, storyDraft.caption]
       );
+      storiesAdded += 1;
     }
   }
 
@@ -242,6 +262,7 @@ export async function refreshCampusStoriesAndNotes(user: UserRow, count = 6): Pr
       );
     }
   }
+  return storiesAdded;
 }
 
 export async function maybeRunLazyFeedGeneration(user: UserRow): Promise<boolean> {
@@ -254,13 +275,16 @@ export async function maybeRunLazyFeedGeneration(user: UserRow): Promise<boolean
   );
 
   if (!latest) {
-    await createAutonomousBotPost({ user, withCascade: false });
+    await createAutonomousBotPost({ user, withCascade: true });
     return true;
   }
 
   const hoursSince = (Date.now() - new Date(latest.created_at).getTime()) / (1000 * 60 * 60);
-  if (hoursSince >= 4) {
-    await createAutonomousBotPost({ user, withCascade: true });
+  if (hoursSince >= 6) {
+    for (let i = 0; i < 3; i++) {
+      await createAutonomousBotPost({ user, withCascade: true });
+    }
+    await refreshCampusStoriesAndNotes(user, 5, 5);
     return true;
   }
 

@@ -14,6 +14,11 @@ import {
   getCampusClockSnapshot,
   getSlotFromHour,
 } from "@/lib/time/campus-clock";
+import {
+  detectTaggedPersonas,
+  selectBotPostCommenters,
+  selectUserPostCommenters,
+} from "@/lib/graph/engagement-rules";
 import type { UserRow } from "@/lib/db/session";
 import { enforceMediaAttachmentPolicy, getMediaUnlockTier } from "@/lib/media/tiers";
 import {
@@ -198,11 +203,26 @@ interface StaticSettings {
   speed_multiplier: number;
 }
 
+interface PendingCommentJob {
+  id: string;
+  post_id: string;
+  persona_id: string;
+  parent_comment_id: string | null;
+  parent_author_name: string | null;
+  parent_body: string | null;
+  is_user_post: boolean;
+  like_post: boolean;
+  extra_context?: string | null;
+  deliver_at: number;
+}
+
 interface StaticStore {
   user: UserRow | null;
   states: Record<string, PersonaState>;
   posts: StoredPost[];
   comments: StoredComment[];
+  pendingComments: PendingCommentJob[];
+  last6hDropCampusMs: number;
   stories: StoredStory[];
   notes: StoredNote[];
   messages: StoredDmMessage[];
@@ -292,6 +312,8 @@ function emptyStore(): StaticStore {
     states: {},
     posts: [],
     comments: [],
+    pendingComments: [],
+    last6hDropCampusMs: Date.now(),
     stories: [],
     notes: [],
     messages: [],
@@ -433,7 +455,7 @@ function createBotPost(
   store: StaticStore,
   persona: PersonaRow,
   createdOffsetMs = 0,
-  opts?: { recentReason?: string | null; forceFormat?: "photo" | "text" }
+  opts?: { recentReason?: string | null; forceFormat?: "photo" | "text"; skipComments?: boolean }
 ): StoredPost {
   const user = store.user!;
   const recentUrls = store.posts.slice(0, 12).map((p) => p.image_url || "").filter(Boolean);
@@ -529,7 +551,287 @@ function createBotPost(
     created_at: nowIso(createdOffsetMs),
   };
   store.posts.unshift(post);
+  if (!opts?.skipComments) {
+    seedCommentsForBotPost(store, post, persona, createdOffsetMs);
+  }
   return post;
+}
+
+function seedCommentsForBotPost(
+  store: StaticStore,
+  post: StoredPost,
+  author: PersonaRow,
+  baseOffsetMs = 0
+) {
+  const user = store.user;
+  if (!user) return;
+  const clock = getCampusClockSnapshot(user.clock_offset_minutes ?? 0, user.current_day);
+  const picked = selectBotPostCommenters({
+    postText: post.body,
+    author,
+    personas: PERSONA_ROWS,
+    edges: EDGE_SEEDS,
+    clockHour: clock.hour,
+    clockSlot: clock.slot,
+  });
+
+  picked.forEach((item, idx) => {
+    const commenter = item.persona;
+    const st = store.states[commenter.id];
+    const draft = mockFeedComment({
+      persona: commenter,
+      user,
+      postBody: post.body,
+      isUserPost: false,
+      state: st
+        ? {
+            affinity: st.affinity,
+            trust: st.trust,
+            romantic_tension: st.romantic_tension,
+            current_mood: st.current_mood,
+            internal_thought: st.internal_thought,
+            relationship_stage: st.relationship_stage,
+          }
+        : null,
+      edge: item.edge
+        ? {
+            relation_type: item.edge.relation_type,
+            affinity: item.edge.affinity,
+            friction: item.edge.friction,
+            shared_lore: item.edge.shared_lore,
+          }
+        : null,
+      extraContext: item.mandatory ? `You were directly tagged/mentioned in this post by ${author.display_name}!` : null,
+    });
+    if (!draft.comment) return;
+    const commentObj: StoredComment = {
+      id: uid(),
+      post_id: post.id,
+      parent_comment_id: null,
+      author_type: "persona",
+      author_persona_id: commenter.id,
+      body: draft.comment,
+      likes_count: 1 + (idx % 4),
+      created_at: nowIso(Math.min(0, baseOffsetMs + (idx + 1) * 90_000)),
+    };
+    store.comments.push(commentObj);
+  });
+}
+
+function deliverSinglePendingComment(store: StaticStore, job: PendingCommentJob): boolean {
+  const user = store.user;
+  if (!user) return false;
+  const target = store.posts.find((p) => p.id === job.post_id);
+  const persona = PERSONA_MAP[job.persona_id];
+  if (!target || !persona) return false;
+
+  if (job.like_post && !target.liked_by_personas.includes(persona.id)) {
+    target.liked_by_personas.push(persona.id);
+    target.likes_count += 1;
+    target.views_count += 4;
+    emitEvent("feed:likes_bump", {
+      post_id: target.id,
+      likes_count: target.likes_count,
+      views_count: target.views_count,
+    });
+  }
+
+  const st = store.states[persona.id];
+  const draft = mockFeedComment({
+    persona,
+    user,
+    postBody: target.body,
+    isUserPost: job.is_user_post,
+    state: st
+      ? {
+          affinity: st.affinity,
+          trust: st.trust,
+          romantic_tension: st.romantic_tension,
+          current_mood: st.current_mood,
+          internal_thought: st.internal_thought,
+          relationship_stage: st.relationship_stage,
+        }
+      : null,
+    parentComment:
+      job.parent_body && job.parent_author_name
+        ? { authorName: job.parent_author_name, body: job.parent_body }
+        : null,
+    extraContext: job.extra_context ?? null,
+  });
+
+  if (!draft.comment) return false;
+  const newComment: StoredComment = {
+    id: uid(),
+    post_id: target.id,
+    parent_comment_id: job.parent_comment_id,
+    author_type: "persona",
+    author_persona_id: persona.id,
+    body: draft.comment,
+    likes_count: 0,
+    created_at: nowIso(),
+  };
+  store.comments.push(newComment);
+  updatePersonaState(store, persona.id, { affinityDelta: Math.max(1, draft.affinity_delta || 1) });
+  emitEvent("feed:comment", {
+    post_id: target.id,
+    comment: formatCommentNode(newComment, user),
+  });
+  emitEvent("notification:push", {
+    title: persona.display_name,
+    body: job.parent_comment_id ? `replied: "${draft.comment}"` : `commented: "${draft.comment}"`,
+    route: "/feed",
+  });
+  return true;
+}
+
+function flushPendingComments(store: StaticStore, forceAll = false): boolean {
+  if (!Array.isArray(store.pendingComments) || store.pendingComments.length === 0) return false;
+  const now = Date.now();
+  const remaining: PendingCommentJob[] = [];
+  let changed = false;
+  for (const job of store.pendingComments) {
+    if (forceAll || job.deliver_at <= now) {
+      deliverSinglePendingComment(store, job);
+      changed = true;
+    } else {
+      remaining.push(job);
+    }
+  }
+  store.pendingComments = remaining;
+  return changed;
+}
+
+function enqueuePendingComment(store: StaticStore, job: PendingCommentJob) {
+  if (!Array.isArray(store.pendingComments)) store.pendingComments = [];
+  store.pendingComments.push(job);
+  const waitMs = Math.max(200, job.deliver_at - Date.now());
+  setTimeout(() => {
+    const s = loadStore();
+    if (!s.user || !Array.isArray(s.pendingComments)) return;
+    const idx = s.pendingComments.findIndex((j) => j.id === job.id);
+    if (idx < 0) return;
+    const [due] = s.pendingComments.splice(idx, 1);
+    deliverSinglePendingComment(s, due);
+    saveStore(s);
+  }, waitMs);
+}
+
+/**
+ * Adds at least `minCount` brand-new 24h campus stories (personas may repeat naturally
+ * to create multi-slide stories, just like real Instagram!).
+ */
+function addNewCampusStories(store: StaticStore, minCount = 5): number {
+  if (!store.user) return 0;
+  const clock = getCampusClockSnapshot(store.user.clock_offset_minutes ?? 0, store.user.current_day);
+  const awake = PERSONA_ROWS.filter((p) =>
+    isPersonaOnline(p.activity_schedule, clock.slot, clock.hour)
+  );
+  const pool = awake.length >= 3 ? awake : PERSONA_ROWS;
+  const usedUrls = store.stories.map((s) => s.media_url);
+
+  const chosen: PersonaRow[] = [];
+  for (let i = 0; i < minCount; i++) {
+    // Allow natural repeat (~25%) so someone can post multiple story slides in a 6h window
+    if (chosen.length > 0 && Math.random() < 0.25) {
+      chosen.push(chosen[Math.floor(Math.random() * chosen.length)]);
+    } else {
+      const idx = (store.user.current_day * 7 + clock.hour * 3 + i * 5 + Math.floor(Math.random() * pool.length)) % pool.length;
+      chosen.push(pool[idx]);
+    }
+  }
+
+  let added = 0;
+  chosen.forEach((p, idx) => {
+    const draft = mockBotStory({ persona: p, user: store.user! });
+    const photo = pickStaticCampusPhoto({
+      persona: p,
+      prompt: draft.image_prompt || draft.caption,
+      sceneKind: "story",
+      excludeUrls: usedUrls,
+    });
+    usedUrls.push(photo.imageUrl);
+    store.stories.unshift({
+      id: uid(),
+      author_type: "persona",
+      author_persona_id: p.id,
+      media_url: photo.imageUrl,
+      caption: draft.caption,
+      audience: "campus",
+      viewed_by_user: false,
+      liked_by_user: false,
+      expires_at: nowIso(24 * 60 * 60 * 1000),
+      created_at: nowIso(-idx * 7 * 60 * 1000),
+    });
+    added += 1;
+  });
+  return added;
+}
+
+function generate6hCampusDrop(
+  store: StaticStore,
+  minPosts = 3,
+  minStories = 5
+): { createdPosts: string[]; createdStories: number } {
+  const user = store.user!;
+  const clock = getCampusClockSnapshot(user.clock_offset_minutes ?? 0, user.current_day);
+  const awakePersonas = PERSONA_ROWS.filter((p) =>
+    isPersonaOnline(p.activity_schedule, clock.slot, clock.hour)
+  );
+  const pool = awakePersonas.length >= 3 ? awakePersonas : PERSONA_ROWS;
+  const emotionallyActive = pool.filter((p) => {
+    const st = store.states[p.id];
+    return (
+      st &&
+      (st.current_mood === "annoyed" ||
+        st.current_mood === "jealous" ||
+        st.current_mood === "suspicious" ||
+        st.is_rival ||
+        st.affinity >= 45 ||
+        st.romantic_tension >= 35)
+    );
+  });
+
+  const chosenPosters: PersonaRow[] = [];
+  if (emotionallyActive.length > 0) {
+    chosenPosters.push(emotionallyActive[(user.current_day + clock.hour) % emotionallyActive.length]);
+  }
+  while (chosenPosters.length < minPosts) {
+    // Allow natural repeat (~25%) so the same active student can post more than once in 6h
+    if (chosenPosters.length > 0 && Math.random() < 0.25) {
+      chosenPosters.push(chosenPosters[Math.floor(Math.random() * chosenPosters.length)]);
+    } else {
+      const idx =
+        (user.current_day * 5 + clock.hour * 3 + chosenPosters.length * 7 + Math.floor(Math.random() * pool.length)) %
+        pool.length;
+      chosenPosters.push(pool[idx]);
+    }
+  }
+
+  const createdPosts: string[] = [];
+  chosenPosters.forEach((p, idx) => {
+    const post = createBotPost(store, p, -idx * 12 * 60 * 1000, {
+      forceFormat: idx === 1 ? "text" : undefined,
+    });
+    createdPosts.push(post.id);
+  });
+
+  const createdStories = addNewCampusStories(store, minStories);
+  store.last6hDropCampusMs = clock.date.getTime();
+  return { createdPosts, createdStories };
+}
+
+function maybeRunPassive6hDrop(store: StaticStore): boolean {
+  if (!store.user) return false;
+  const campusNowMs = getCampusClockSnapshot(
+    store.user.clock_offset_minutes ?? 0,
+    store.user.current_day
+  ).date.getTime();
+  const lastDrop = store.last6hDropCampusMs || campusNowMs;
+  if (campusNowMs - lastDrop >= 6 * 60 * 60 * 1000) {
+    generate6hCampusDrop(store, 3, 5);
+    return true;
+  }
+  return false;
 }
 
 function ensureCampusStoriesAndNotes(store: StaticStore, targetCount = 6) {
@@ -540,35 +842,7 @@ function ensureCampusStoriesAndNotes(store: StaticStore, targetCount = 6) {
 
   const botStories = store.stories.filter((s) => s.author_type === "persona");
   if (botStories.length < targetCount) {
-    const existingAuthors = new Set(botStories.map((s) => s.author_persona_id));
-    const candidates = PERSONA_ROWS.filter((p) => !existingAuthors.has(p.id));
-    const needed = targetCount - botStories.length;
-    const usedUrls = store.stories.map((s) => s.media_url);
-    for (let i = 0; i < Math.min(needed, candidates.length); i++) {
-      const p = candidates[(i * 3 + store.user.current_day) % candidates.length];
-      if (!p || existingAuthors.has(p.id)) continue;
-      existingAuthors.add(p.id);
-      const draft = mockBotStory({ persona: p, user: store.user });
-      const photo = pickStaticCampusPhoto({
-        persona: p,
-        prompt: draft.image_prompt || draft.caption,
-        sceneKind: "story",
-        excludeUrls: usedUrls,
-      });
-      usedUrls.push(photo.imageUrl);
-      store.stories.push({
-        id: uid(),
-        author_type: "persona",
-        author_persona_id: p.id,
-        media_url: photo.imageUrl,
-        caption: draft.caption,
-        audience: "campus",
-        viewed_by_user: false,
-        liked_by_user: false,
-        expires_at: nowIso(24 * 60 * 60 * 1000),
-        created_at: nowIso(-(i + 1) * 18 * 60 * 1000),
-      });
-    }
+    addNewCampusStories(store, Math.max(5, targetCount - botStories.length));
   }
 
   const botNotes = store.notes.filter((n) => n.author_type === "persona");
@@ -1129,7 +1403,11 @@ export async function handleStaticApiRequest(
     ];
     for (const sc of starterComments) {
       const post = starterPosts[sc.authorId];
-      if (post) {
+      if (!post) continue;
+      const alreadyCommented = fresh.comments.some(
+        (c) => c.post_id === post.id && c.author_persona_id === sc.commenterId
+      );
+      if (!alreadyCommented) {
         fresh.comments.push({
           id: uid(),
           post_id: post.id,
@@ -1144,6 +1422,7 @@ export async function handleStaticApiRequest(
     }
 
     ensureCampusStoriesAndNotes(fresh, 6);
+    fresh.last6hDropCampusMs = Date.now();
     saveStore(fresh);
 
     return jsonRes({
@@ -1252,6 +1531,10 @@ export async function handleStaticApiRequest(
 
   // 3. GET /api/v1/feed
   if (pathname === "/api/v1/feed" && method === "GET") {
+    const flushed = flushPendingComments(store);
+    const dropped = maybeRunPassive6hDrop(store);
+    if (flushed || dropped) saveStore(store);
+
     const limit = Math.min(50, Math.max(5, Number(url.searchParams.get("limit") || "20")));
     const offset = Math.max(0, Number(url.searchParams.get("offset") || "0"));
     const authorFilter = url.searchParams.get("author");
@@ -1368,73 +1651,38 @@ export async function handleStaticApiRequest(
       created_at: nowIso(),
     };
     store.posts.unshift(post);
-    saveStore(store);
 
-    // Schedule 2 realistic campus reactions (likes + comments)
-    const commenters = PERSONA_ROWS.filter((p) => {
-      const st = store.states[p.id];
-      return st && (st.user_follows || st.affinity >= 10 || p.id === "chloe" || p.id === "leo");
-    }).slice(0, 2);
-
-    commenters.forEach((persona, idx) => {
-      setTimeout(() => {
-        const s = loadStore();
-        if (!s.user) return;
-        const target = s.posts.find((p) => p.id === post.id);
-        if (!target) return;
-        if (!target.liked_by_personas.includes(persona.id)) {
-          target.liked_by_personas.push(persona.id);
-          target.likes_count += 1;
-          target.views_count += 5;
-          emitEvent("feed:likes_bump", {
-            post_id: target.id,
-            likes_count: target.likes_count,
-            views_count: target.views_count,
-          });
-        }
-        const st = s.states[persona.id];
-        const draft = mockFeedComment({
-          persona,
-          user: s.user,
-          postBody: target.body,
-          isUserPost: true,
-          state: {
-            affinity: st?.affinity ?? 0,
-            trust: st?.trust ?? 0,
-            romantic_tension: st?.romantic_tension ?? 0,
-            current_mood: st?.current_mood ?? "chill",
-            internal_thought: st?.internal_thought ?? "",
-            relationship_stage: st?.relationship_stage ?? "stranger",
-          },
-        });
-        if (draft.comment) {
-          const newComment: StoredComment = {
-            id: uid(),
-            post_id: target.id,
-            parent_comment_id: null,
-            author_type: "persona",
-            author_persona_id: persona.id,
-            body: draft.comment,
-            likes_count: 0,
-            created_at: nowIso(),
-          };
-          s.comments.push(newComment);
-          updatePersonaState(s, persona.id, { affinityDelta: 2 });
-          saveStore(s);
-          emitEvent("feed:comment", {
-            post_id: target.id,
-            comment: formatCommentNode(newComment, s.user),
-          });
-          emitEvent("notification:push", {
-            title: persona.display_name,
-            body: `commented: "${draft.comment}"`,
-            route: "/feed",
-          });
-        } else {
-          saveStore(s);
-        }
-      }, scaledDelay(3500 + idx * 4500, 1200));
+    // Evaluate commenters:
+    // - Anyone tagged with @handle / @id / @name is 100% OBLIGATED to comment!
+    // - Untagged personas decide via random mood + relationship + topic triggers vs their personality bar!
+    const postClock = getCampusClockSnapshot(user.clock_offset_minutes ?? 0, user.current_day);
+    const selectedCommenters = selectUserPostCommenters({
+      postText: `${post.body} ${post.image_caption_ai || ""}`,
+      personas: PERSONA_ROWS,
+      getState: (pid) => store.states[pid],
+      clockHour: postClock.hour,
+      clockSlot: postClock.slot,
+      audience: post.audience,
+      maxUntagged: 5,
     });
+
+    selectedCommenters.forEach((item, idx) => {
+      const delayMs = scaledDelay(2200 + idx * 2400, item.mandatory ? 900 + idx * 700 : 1200 + idx * 900);
+      enqueuePendingComment(store, {
+        id: uid(),
+        post_id: post.id,
+        persona_id: item.persona.id,
+        parent_comment_id: null,
+        parent_author_name: null,
+        parent_body: null,
+        is_user_post: true,
+        like_post: item.reason !== "rival_shade",
+        extra_context: item.mandatory ? `User directly tagged/mentioned you in this post.` : null,
+        deliver_at: Date.now() + delayMs,
+      });
+    });
+
+    saveStore(store);
 
     return jsonRes(
       {
@@ -1449,6 +1697,11 @@ export async function handleStaticApiRequest(
           liked_by_handles: [],
           comments: [],
         },
+        scheduled_commenters: selectedCommenters.map((c) => ({
+          persona_id: c.persona.id,
+          mandatory: c.mandatory,
+          reason: c.reason,
+        })),
         energy: user.energy,
         max_energy: user.max_energy,
       },
@@ -1510,55 +1763,32 @@ export async function handleStaticApiRequest(
       store.comments.push(created);
       const payload = formatCommentNode(created, user);
 
-      const responderId = parent?.author_persona_id || post.author_persona_id;
-      if (responderId && PERSONA_MAP[responderId]) {
-        updatePersonaState(store, responderId, { affinityDelta: 2 });
-        const responder = PERSONA_MAP[responderId];
-        setTimeout(() => {
-          const s = loadStore();
-          if (!s.user) return;
-          const st = s.states[responder.id];
-          const draft = mockFeedComment({
-            persona: responder,
-            user: s.user,
-            postBody: post.body,
-            isUserPost: post.author_type === "user",
-            state: {
-              affinity: st?.affinity ?? 0,
-              trust: st?.trust ?? 0,
-              romantic_tension: st?.romantic_tension ?? 0,
-              current_mood: st?.current_mood ?? "chill",
-              internal_thought: st?.internal_thought ?? "",
-              relationship_stage: st?.relationship_stage ?? "stranger",
-            },
-            parentComment: { authorName: s.user.display_name, body: commentText },
-          });
-          if (draft.comment) {
-            const reply: StoredComment = {
-              id: uid(),
-              post_id: post.id,
-              parent_comment_id: created.id,
-              author_type: "persona",
-              author_persona_id: responder.id,
-              body: draft.comment,
-              likes_count: 0,
-              created_at: nowIso(),
-            };
-            s.comments.push(reply);
-            saveStore(s);
-            emitEvent("feed:comment", { post_id: post.id, comment: formatCommentNode(reply, s.user) });
-            emitEvent("notification:push", {
-              title: responder.display_name,
-              body: `replied: "${draft.comment}"`,
-              route: "/feed",
-            });
-          }
-        }, scaledDelay(4500, 1200));
-      }
+      // Every @tagged persona in the comment MUST reply, plus parent commenter / post author!
+      const taggedIds = detectTaggedPersonas(commentText, PERSONA_ROWS).map((p) => p.id);
+      const directTargetId = parent?.author_persona_id || post.author_persona_id;
+      const responderIds = Array.from(
+        new Set([...taggedIds, ...(directTargetId && PERSONA_MAP[directTargetId] ? [directTargetId] : [])])
+      );
+
+      responderIds.forEach((pid, idx) => {
+        updatePersonaState(store, pid, { affinityDelta: 2 });
+        enqueuePendingComment(store, {
+          id: uid(),
+          post_id: post.id,
+          persona_id: pid,
+          parent_comment_id: created.id,
+          parent_author_name: user.display_name,
+          parent_body: commentText,
+          is_user_post: post.author_type === "user",
+          like_post: false,
+          extra_context: taggedIds.includes(pid) ? `User directly tagged/mentioned you in a comment.` : null,
+          deliver_at: Date.now() + scaledDelay(2500 + idx * 2000, 900 + idx * 700),
+        });
+      });
 
       saveStore(store);
       emitEvent("feed:comment", { post_id: post.id, comment: payload });
-      return jsonRes({ comment: payload, reply_scheduled_for: responderId || null }, 201);
+      return jsonRes({ comment: payload, reply_scheduled_for: responderIds[0] || null }, 201);
     }
 
     if (action === "share") {
@@ -1635,6 +1865,7 @@ export async function handleStaticApiRequest(
 
   // 6. Stories: GET/POST /api/v1/stories & POST /api/v1/stories/:id/interact
   if (pathname === "/api/v1/stories" && method === "GET") {
+    maybeRunPassive6hDrop(store);
     ensureCampusStoriesAndNotes(store, 6);
     saveStore(store);
 
@@ -2654,43 +2885,16 @@ export async function handleStaticApiRequest(
       }
     }
 
-    // Create 2 fresh campus posts faithfully from personas who are awake at this exact clock hour
-    // (prioritizing anyone with strong feelings/mood toward the user so indiretas/shoutouts surface naturally!)
-    const awakePersonas = PERSONA_ROWS.filter((p) =>
-      isPersonaOnline(p.activity_schedule, nextClock.slot, nextClock.hour)
+    // Flush any pending user-post comments first so nothing is missed on time jump
+    flushPendingComments(store, true);
+
+    // Every +6h produces at least 3 new posts (with AI comments) & 5 new stories (personas may repeat).
+    // +24h produces at least 4 new posts & 6 new stories.
+    const { createdPosts, createdStories } = generate6hCampusDrop(
+      store,
+      mode === "day" ? 4 : 3,
+      mode === "day" ? 6 : 5
     );
-    const pool = awakePersonas.length >= 2 ? awakePersonas : PERSONA_ROWS;
-    const emotionallyActive = pool.filter((p) => {
-      const st = store.states[p.id];
-      return (
-        st &&
-        (st.current_mood === "annoyed" ||
-          st.current_mood === "jealous" ||
-          st.current_mood === "suspicious" ||
-          st.is_rival ||
-          st.affinity >= 45 ||
-          st.romantic_tension >= 35)
-      );
-    });
-
-    const chosenPosters: PersonaRow[] = [];
-    if (emotionallyActive.length > 0) {
-      chosenPosters.push(emotionallyActive[(user.current_day + nextClock.hour) % emotionallyActive.length]);
-    }
-    for (let i = 0; chosenPosters.length < 2 && i < pool.length; i++) {
-      const cand = pool[(user.current_day * 5 + nextClock.hour + i * 3) % pool.length];
-      if (cand && !chosenPosters.some((c) => c.id === cand.id)) {
-        chosenPosters.push(cand);
-      }
-    }
-
-    const createdPosts: string[] = [];
-    chosenPosters.forEach((p, idx) => {
-      const post = createBotPost(store, p, -idx * 1000, {
-        forceFormat: idx === 1 ? "text" : undefined,
-      });
-      createdPosts.push(post.id);
-    });
     ensureCampusStoriesAndNotes(store, 6);
 
     // Tier-gated World Director: invite or spontaneous ping for personas the user has built affinity with
@@ -2811,6 +3015,7 @@ export async function handleStaticApiRequest(
       completed_invites: completedInvites,
       expired_events: 0,
       created_posts: createdPosts.length,
+      created_stories: createdStories,
       director_events: directorEvents,
     });
   }

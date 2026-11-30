@@ -173,6 +173,7 @@ export async function simulateCampusTime(
   completedInvites: string[];
   expiredEvents: string[];
   createdPosts: Array<{ id: string; author_persona_id: string; body: string }>;
+  createdStories: number;
   directorEvents: Array<{ id: string; event_type: string; persona_id: string; title: string }>;
 }> {
   const user = await dbQueryOne<UserRow>("SELECT * FROM users WHERE id = $1", [userId]);
@@ -228,20 +229,42 @@ export async function simulateCampusTime(
 
   const createdPosts: Array<{ id: string; author_persona_id: string; body: string }> = [];
 
-  if (mode === "day") {
-    // Spec requirement: +24h generates 2 bot posts + 2-3 proactive DMs based on memory/gossip!
-    const botAuthors = await dbQuery<PersonaRow>(
-      "SELECT * FROM personas WHERE is_active = TRUE ORDER BY RANDOM() LIMIT 2"
-    );
-    for (const bot of botAuthors.rows) {
-      const p = await createAutonomousBotPost({
-        user: activeUser,
-        persona: bot,
-        withCascade: true,
-      });
-      if (p) createdPosts.push(p);
-    }
+  // Every +6h slot MUST produce at least 3 new posts (with AI comments) and at least 5 new stories
+  // (personas may repeat naturally). +24h produces at least 4 new posts and 6 new stories.
+  const postsToCreate = mode === "day" ? 4 : 3;
+  const storiesToCreate = mode === "day" ? 6 : 5;
 
+  const allBotsRes = await dbQuery<PersonaRow>(
+    "SELECT * FROM personas WHERE is_active = TRUE ORDER BY RANDOM()"
+  );
+  const allBots = allBotsRes.rows;
+  const chosenAuthors: PersonaRow[] = [];
+  for (let i = 0; i < postsToCreate && allBots.length > 0; i++) {
+    // Allow natural repeat (~25%) so a busy/emotional student can post twice in 6h
+    if (chosenAuthors.length > 0 && Math.random() < 0.25) {
+      chosenAuthors.push(chosenAuthors[Math.floor(Math.random() * chosenAuthors.length)]);
+    } else {
+      chosenAuthors.push(allBots[i % allBots.length]);
+    }
+  }
+
+  for (let i = 0; i < chosenAuthors.length; i++) {
+    const p = await createAutonomousBotPost({
+      user: activeUser,
+      persona: chosenAuthors[i],
+      forceFormat: i === 1 ? "text" : undefined,
+      withCascade: true,
+    });
+    if (p) createdPosts.push(p);
+  }
+
+  const createdStories = await refreshCampusStoriesAndNotes(
+    activeUser,
+    storiesToCreate,
+    storiesToCreate
+  );
+
+  if (mode === "day") {
     // Trigger 2 proactive DMs (prioritizing leaked gossip memories + high affinity personas)
     const gossipCandidates = await dbQuery<{ persona_id: string; fact: string; leaked_by_persona: string | null }>(
       `SELECT DISTINCT ON (persona_id) persona_id, fact, leaked_by_persona
@@ -296,10 +319,10 @@ export async function simulateCampusTime(
         );
       }
     }
-
-    await refreshCampusStoriesAndNotes(activeUser, 4);
-    await flushPendingJobsForUser(activeUser.id, 10);
   }
+
+  // Flush the scheduled comment cascades for the newly created posts so AI comments appear right away!
+  await flushPendingJobsForUser(activeUser.id, 18);
 
   // 3. Generate World Director autonomous events (Pings, late_night Emotional Hooks, Conflicting Invites)
   const { createdEvents: directorEvents } = await generateWorldDirectorEvents(activeUser, {
@@ -320,6 +343,7 @@ export async function simulateCampusTime(
     completedInvites,
     expiredEvents,
     createdPosts,
+    createdStories,
     directorEvents,
   };
 }

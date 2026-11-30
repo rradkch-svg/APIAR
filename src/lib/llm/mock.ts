@@ -815,14 +815,63 @@ export function mockFeedComment(params: {
     }
   }
 
+  // Direct @mention / tag reaction (mandatory response when someone tags this persona!)
+  const wasTagged =
+    Boolean(extraContext && /tagged|mentioned/i.test(extraContext)) ||
+    lower.includes(persona.handle.toLowerCase()) ||
+    lower.includes(`@${persona.id.toLowerCase()}`) ||
+    (parentComment?.body?.toLowerCase().includes(persona.handle.toLowerCase()) ?? false) ||
+    (parentComment?.body?.toLowerCase().includes(`@${persona.id.toLowerCase()}`) ?? false);
+
+  if (wasTagged && !edge) {
+    const isRivalOrAnnoyed =
+      state?.relationship_stage === "rival" ||
+      state?.current_mood === "annoyed" ||
+      state?.current_mood === "jealous";
+    const isGuarded = ["jade", "sofia", "helena", "camila", "cole", "victor", "ezra"].includes(
+      persona.id
+    );
+    const taggedPool = isRivalOrAnnoyed
+      ? [
+          `bold of you to tag me in this ${slang} 💀`,
+          `saw the mention. keep my handle out of it next time.`,
+          `oh you really tagged me like nothing happened huh`,
+        ]
+      : isStrangerToUser
+        ? isGuarded
+          ? [
+              `saw the tag — what's up?`,
+              `wait why'd you tag me in this lol, hi tho`,
+              `just saw the mention. not bad tbh.`,
+            ]
+          : [
+              `omg saw the tag!! hey welcome to campus ✨`,
+              `ayy thanks for tagging me ${slang}, what's the vibe?`,
+              `just got the mention haha I'm here!`,
+            ]
+        : [
+            `you tagged me so you know I had to pull up ${slang}`,
+            `haha saw the mention immediately, I got you`,
+            `called to the thread and I delivered 😌`,
+          ];
+    return {
+      comment: applyPersonaStyle(
+        pick(taggedPool, hashText(persona.id + postBody + (parentComment?.body || ""))),
+        persona
+      ).slice(0, 180),
+      likes_post: !isRivalOrAnnoyed,
+      affinity_delta: isRivalOrAnnoyed ? -1 : 2,
+    };
+  }
+
   // Top-level comment on a stranger's post (realistic casual campus politeness!)
   if (isStrangerToUser) {
     const politeStrangerComments = [
-      `clean shot, welcome to campus!`,
-      `nice vibe, which building is that near?`,
-      `solid pic ${slang}`,
-      `cool aesthetic, welcome to Vela`,
-      `nice lighting on this one`,
+      `solid post, welcome to campus!`,
+      `nice vibe ${slang}, how's the week going?`,
+      `felt this ${slang}`,
+      `welcome to Vela, good energy on this one`,
+      `lowkey accurate tbh`,
     ];
     return {
       comment: applyPersonaStyle(

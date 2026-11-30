@@ -82,16 +82,28 @@ export async function POST(
       comment: commentPayload,
     });
 
-    // Determine which persona should notice & reply back realistically!
+    // Determine which personas MUST reply:
+    // 1) Any persona explicitly tagged with @handle/@id/@name in the comment (mandatory!)
+    // 2) Parent commenter or post author
+    const allPersonasRes = await dbQuery<{ id: string; handle: string; display_name: string }>(
+      "SELECT id, handle, display_name FROM personas WHERE is_active = TRUE"
+    );
+    const { detectTaggedPersonas } = await import("@/lib/graph/engagement-rules");
+    const taggedResponders = detectTaggedPersonas(parsed.data.body, allPersonasRes.rows).map(
+      (p) => p.id
+    );
     const targetPersonaId = parent?.author_persona_id || post.author_persona_id;
-    let replyScheduledFor: string | null = null;
+    const responderIds = Array.from(
+      new Set([...taggedResponders, ...(targetPersonaId ? [targetPersonaId] : [])])
+    );
+    const replyScheduledFor: string | null = responderIds[0] || null;
 
-    if (targetPersonaId) {
-      await applyUserPersonaStateUpdate(user.id, targetPersonaId, {
+    for (let i = 0; i < responderIds.length; i++) {
+      const pid = responderIds[i];
+      await applyUserPersonaStateUpdate(user.id, pid, {
         affinityDelta: 2,
       });
-      replyScheduledFor = targetPersonaId;
-      const delayMs = scaleDelayMs(12000 + Math.random() * 18000, 3000);
+      const delayMs = scaleDelayMs(10000 + i * 5000 + Math.random() * 12000, 2500 + i * 1500);
       await dbQuery(
         `INSERT INTO scheduled_jobs (user_id, job_type, payload, run_at, status)
          VALUES ($1, 'comment_reply', $2::jsonb, $3, 'pending')`,
@@ -100,7 +112,7 @@ export async function POST(
           JSON.stringify({
             post_id: postId,
             parent_comment_id: inserted.id,
-            responder_id: targetPersonaId,
+            responder_id: pid,
           }),
           new Date(Date.now() + delayMs).toISOString(),
         ]

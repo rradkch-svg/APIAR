@@ -37,6 +37,7 @@ export async function POST(req: Request) {
       completed_invites: result.completedInvites,
       expired_events: result.expiredEvents,
       created_posts: result.createdPosts,
+      created_stories: result.createdStories,
       director_events: result.directorEvents,
     });
   } catch (err) {
