@@ -78,8 +78,8 @@ export default function ComposePostPage() {
 
   return (
     <AppShell hideBottomNav>
-      <form onSubmit={handleShare} className="flex min-h-dvh flex-col bg-[#0D0E12]">
-        <header className="sticky top-0 z-20 flex h-[50px] items-center justify-between border-b border-white/[0.08] bg-[#0D0E12] px-4">
+      <form onSubmit={handleShare} className="flex min-h-[calc(100dvh-38px)] flex-col bg-[#0D0E12]">
+        <header className="sticky top-[38px] z-20 flex h-[50px] items-center justify-between border-b border-white/[0.08] bg-[#0D0E12] px-4">
           <button
             type="button"
             onClick={() => router.back()}
@@ -147,15 +147,16 @@ export default function ComposePostPage() {
                 <Plus className="h-5 w-5" />
               </div>
               <span className="text-[14px] font-medium">Tap to add photo or carousel</span>
+              <span className="text-[12px] text-[#8E8E93]/80">Optional — leave blank to post text only</span>
             </label>
           )}
 
-          {/* Clean Borderless Caption Field */}
+          {/* Clean Borderless Caption / Text Post Field */}
           <div className="border-b border-white/[0.08] pb-3">
             <textarea
               rows={3}
               maxLength={600}
-              placeholder="Write a caption..."
+              placeholder={mediaUrls.length > 0 ? "Write a caption..." : "What's on your mind? (text-only or add a photo)"}
               value={caption}
               onChange={(e) => setCaption(e.target.value)}
               className="w-full resize-none bg-transparent text-[15px] leading-relaxed text-white placeholder-[#8E8E93] focus:outline-none"

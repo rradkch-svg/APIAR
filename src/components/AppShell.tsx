@@ -5,6 +5,7 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { Heart, Home, PlusSquare, Search } from "lucide-react";
 import { useRealtime } from "./RealtimeProvider";
+import { IosStatusBar } from "./IosStatusBar";
 
 interface AppShellProps {
   children: React.ReactNode;
@@ -34,6 +35,7 @@ export function AppShell({ children, hideBottomNav = false }: AppShellProps) {
 
   return (
     <div className="mx-auto flex min-h-dvh w-full max-w-[430px] flex-col border-x border-white/[0.08] bg-[#0D0E12]">
+      <IosStatusBar />
       <main className={`flex-1 ${hideBottomNav ? "" : "pb-[54px]"}`}>{children}</main>
 
       {/* Native iOS 5-Icon Bottom Nav — Strictly NO text labels underneath */}

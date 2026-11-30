@@ -1,4 +1,5 @@
 import { PERSONA_SEEDS, type PersonaRow, type TimeSlot } from "../personas/metadata";
+import { getCampusClockSnapshot } from "../time/campus-clock";
 import type { UserRow } from "../db/session";
 import { getMediaUnlockTier, type MediaAttachmentDraft } from "../media/tiers";
 import type {
@@ -947,237 +948,462 @@ export function mockBotPost(params: {
   persona: PersonaRow;
   user: UserRow;
   contextHint?: string;
+  userState?: (PersonaStateContext & { is_rival?: boolean; dm_turns_count?: number }) | null;
+  recentMemories?: MemoryPromptItem[];
+  recentReason?: string | null;
+  edges?: Array<{
+    target_id: string;
+    target_name: string;
+    target_handle: string;
+    relation_type: string;
+    affinity: number;
+    friction: number;
+    shared_lore: string;
+  }>;
+  forceFormat?: "photo" | "text";
 }): BotPostOutput {
-  const { persona, user, contextHint } = params;
+  const { persona, user, contextHint, userState, recentMemories = [], recentReason, edges = [], forceFormat } = params;
+  const clock = getCampusClockSnapshot(user.clock_offset_minutes ?? 0, user.current_day);
+  const slot: TimeSlot = clock.slot;
+  const seed = hashText(`${persona.id}:${user.current_day}:${clock.hour}:${recentReason || ""}:${Date.now()}`);
+  const slang = persona.typing_style.slang[0] || "ngl";
+
   if (contextHint && contextHint.includes("HANGOUT_RECAP:")) {
     const title = contextHint.replace("HANGOUT_RECAP:", "").trim();
     const body = applyPersonaStyle(
-      `just wrapped ${title} with ${user.handle} — actually such a good time fr`,
+      `just wrapped ${title} with ${user.handle} — actually such a good time ${slang}`,
       persona
     );
     return {
       body: body.slice(0, 260),
-      image_prompt: `Candid campus hangout moment for ${title}, warm lighting`,
+      post_format: "photo",
+      photo_subject: "scene",
+      image_prompt: `Candid campus hangout moment for ${title}, ${slot.replace("_", " ")} lighting`,
       location_tag: "Main Quad",
       mood: "hyped",
     };
   }
 
-  const slotPosts: Record<
-    string,
-    Array<{ body: string; image_prompt: string; location_tag: string }>
+  // Helper: pick whether this post is text-only or photo (respecting forceFormat)
+  const wantTextOnly = (textChance: number): boolean => {
+    if (forceFormat === "text") return true;
+    if (forceFormat === "photo") return false;
+    return (seed % 100) < Math.round(textChance * 100);
+  };
+
+  // =========================================================================
+  // 1. FEELINGS ABOUT THE USER (Indiretas, Diretas, or Warmth/Crush)
+  // =========================================================================
+  const hasNegativeTrigger =
+    recentReason === "flaked" ||
+    recentReason === "screenshot" ||
+    recentReason === "declined" ||
+    recentReason === "negative_dm" ||
+    recentReason === "gossip";
+
+  const isAnnoyedOrSuspicious =
+    Boolean(userState) &&
+    (userState!.current_mood === "annoyed" ||
+      userState!.current_mood === "suspicious" ||
+      userState!.current_mood === "jealous");
+
+  const stronglyDislikesUser =
+    Boolean(userState) &&
+    (Boolean(userState!.is_rival) ||
+      userState!.relationship_stage === "rival" ||
+      ((hasNegativeTrigger || isAnnoyedOrSuspicious) &&
+        userState!.affinity <= 8 &&
+        ((userState!.dm_turns_count ?? 0) >= 1 || recentReason === "flaked" || recentReason === "screenshot")));
+
+  const mildlyDislikesUser =
+    !stronglyDislikesUser &&
+    (hasNegativeTrigger ||
+      (Boolean(userState) &&
+        (isAnnoyedOrSuspicious || ((userState!.dm_turns_count ?? 0) >= 2 && userState!.affinity < 18))));
+
+  const hasWarmFeelings =
+    Boolean(userState) && (userState!.affinity >= 45 || userState!.romantic_tension >= 35);
+
+  const shouldPostAboutUser =
+    hasNegativeTrigger ||
+    (stronglyDislikesUser && seed % 100 < 75) ||
+    (mildlyDislikesUser && seed % 100 < 60) ||
+    (hasWarmFeelings && seed % 100 < 35);
+
+  if (shouldPostAboutUser) {
+    const textOnly = wantTextOnly(0.5);
+    const memorySnippet = recentMemories[0]?.fact
+      ? recentMemories[0].fact.replace(/^[^:]+:\s*/, "").slice(0, 55)
+      : null;
+
+    // A) DIRECT CALLOUT ("direta") — strongly dislikes user / rival
+    if (stronglyDislikesUser) {
+      const directPool =
+        recentReason === "screenshot"
+          ? [
+              `${user.handle} really thought screenshotting my DMs wouldn't get back to me 💀 grow up`,
+              `wild how ${user.handle} screenshots private chats and still acts friendly in person. lose my handle.`,
+            ]
+          : recentReason === "flaked"
+            ? [
+                `${user.handle} next time just say you're flaking instead of wasting my entire ${slot.replace("_", " ")}`,
+                `zero patience left for ${user.handle} canceling plans last second and expecting an apology tour`,
+              ]
+            : [
+                `protecting my peace from ${user.handle} for the rest of the semester ${slang}, don't even bother texting`,
+                `${user.handle} keeps bringing the weirdest energy to this campus and i'm officially over pretending otherwise`,
+                `blocking out the noise today (yes ${user.handle} that's directly about you)`,
+              ];
+      const chosen = applyPersonaStyle(pick(directPool, seed), persona);
+      return textOnly
+        ? {
+            body: chosen,
+            post_format: "text",
+            image_prompt: null,
+            location_tag: null,
+            mood: "annoyed",
+          }
+        : {
+            body: chosen,
+            post_format: "photo",
+            photo_subject: "selfie",
+            image_prompt: `Unbothered candid portrait selfie of ${persona.display_name}, ${slot.replace("_", " ")} natural light`,
+            location_tag: "Campus",
+            mood: "annoyed",
+          };
+    }
+
+    // B) SUBTLE INDIRETA (subtweet — NEVER names the user, just like real life!)
+    if (mildlyDislikesUser) {
+      const indirectPool =
+        recentReason === "screenshot"
+          ? [
+              `note to self: be careful who you text around here because some people live for screenshots 🙃`,
+              `funny how some people screenshot conversations the second they get bored. weird behavior ${slang}`,
+            ]
+          : recentReason === "flaked" || recentReason === "declined"
+            ? [
+                `smiling through it because some people on this campus really make plans and vanish last second lol`,
+                `love clearing my ${slot.replace("_", " ")} just for someone to bail last minute. lessons learned.`,
+                `reliability is apparently rare on this campus ${slang}`,
+              ]
+            : recentReason === "gossip"
+              ? [
+                  `campus really has zero secrets huh. tell one person something and suddenly everyone has an opinion`,
+                  `watching people act innocent in person after running their mouth online is peak comedy`,
+                ]
+              : [
+                  `crazy how fast some people show their real energy the second you actually give them a chance`,
+                  `protecting my peace because not everyone who slides into your DMs deserves access ${slang}`,
+                  `some people really say one weird thing and expect you to just pretend it wasn't off`,
+                  memorySnippet
+                    ? `still thinking about how someone really tried telling me "${memorySnippet.toLowerCase()}" with a straight face lol`
+                    : `keeping my circle small this semester, too much fake energy floating around`,
+                ];
+      const chosen = applyPersonaStyle(pick(indirectPool, seed), persona);
+      return textOnly
+        ? {
+            body: chosen,
+            post_format: "text",
+            image_prompt: null,
+            location_tag: null,
+            mood: "annoyed",
+          }
+        : {
+            body: chosen,
+            post_format: "photo",
+            photo_subject: "selfie",
+            image_prompt: `Candid slightly guarded selfie portrait of ${persona.display_name}, ${slot.replace("_", " ")} light`,
+            location_tag: null,
+            mood: "annoyed",
+          };
+    }
+
+    // C) WARM / CRUSH FEELINGS ABOUT USER
+    if (hasWarmFeelings) {
+      const isCrush = (userState?.romantic_tension ?? 0) >= 35;
+      const warmPool = isCrush
+        ? [
+            `idk why talking to one specific person on this campus fixes my entire mood in five minutes`,
+            `definitely wasn't planning on liking anyone this semester yet here we are`,
+            `caught myself smiling at my phone at ${clock.hhmm} like an idiot ${slang}`,
+          ]
+        : [
+            `actually glad ${user.handle} ended up at this school ${slang}, best plot twist of the semester`,
+            `good conversations make this chaotic campus way more bearable`,
+            `shoutout to ${user.handle} for being one of the few normal people here fr`,
+          ];
+      const chosen = applyPersonaStyle(pick(warmPool, seed), persona);
+      return textOnly
+        ? {
+            body: chosen,
+            post_format: "text",
+            image_prompt: null,
+            location_tag: null,
+            mood: isCrush ? "flirty" : "chill",
+          }
+        : {
+            body: chosen,
+            post_format: "photo",
+            photo_subject: isCrush ? "selfie" : "scene",
+            image_prompt: isCrush
+              ? `Soft warm candid selfie of ${persona.display_name} smiling slightly, ${slot.replace("_", " ")}`
+              : `Candid warm campus moment ${slot.replace("_", " ")} coffee walk`,
+            location_tag: "Main Quad",
+            mood: isCrush ? "flirty" : "hyped",
+          };
+    }
+  }
+
+  // =========================================================================
+  // 2. FEELINGS / BANTER / SHADE ABOUT OTHER BOTS (real graph edges!)
+  // =========================================================================
+  if (edges.length > 0 && seed % 100 < 28) {
+    const rivalEdge = edges.find((e) => e.friction >= 0.55 || e.affinity <= -20);
+    const closeEdge = edges.find((e) => e.affinity >= 65);
+    const textOnly = wantTextOnly(0.55);
+
+    if (rivalEdge && (seed % 2 === 0 || !closeEdge)) {
+      const shadePool = [
+        `some people on this campus really think being loud equals being right and it's exhausting`,
+        `trying to mind my business at ${clock.hhmm} while certain people turn every hallway into drama`,
+        `funny how ${rivalEdge.target_handle} always has an opinion until you actually ask them face to face`,
+        `respectfully avoiding certain tables at the union today for my own sanity ${slang}`,
+      ];
+      const chosen = applyPersonaStyle(pick(shadePool, seed), persona);
+      return textOnly
+        ? { body: chosen, post_format: "text", image_prompt: null, location_tag: null, mood: "annoyed" }
+        : {
+            body: chosen,
+            post_format: "photo",
+            photo_subject: "selfie",
+            image_prompt: `Unimpressed candid portrait selfie of ${persona.display_name}, ${slot.replace("_", " ")}`,
+            location_tag: "Student Union",
+            mood: "annoyed",
+          };
+    }
+
+    if (closeEdge) {
+      const hypePool = [
+        `${closeEdge.target_handle} literally carried my entire mood today, owe you coffee for life`,
+        `every time i hang out with ${closeEdge.target_handle} we get zero studying done and zero regrets`,
+        `if you see me and ${closeEdge.target_handle} laughing in the back of lecture no you didn't`,
+      ];
+      const chosen = applyPersonaStyle(pick(hypePool, seed), persona);
+      return textOnly
+        ? { body: chosen, post_format: "text", image_prompt: null, location_tag: null, mood: "amused" }
+        : {
+            body: chosen,
+            post_format: "photo",
+            photo_subject: "scene",
+            image_prompt: `Candid campus friends hanging out ${slot.replace("_", " ")} warm natural lighting`,
+            location_tag: "Main Quad",
+            mood: "hyped",
+          };
+    }
+  }
+
+  // =========================================================================
+  // 3. UNRELATED EVERYDAY CAMPUS THOUGHTS (TEXT-ONLY — 100% CLOCK FAITHFUL!)
+  // =========================================================================
+  const textOnlyBySlot: Record<TimeSlot, string[]> = {
+    morning: [
+      `8am lectures should genuinely be classified as a human rights violation`,
+      `why does iced coffee before 10am hit like a full system reboot ${slang}`,
+      `walking across the quad half awake pretending i read the syllabus`,
+      `my brain does not boot up before 11:00 and professors refuse to respect that`,
+      `convinced the campus cafe line moves slower specifically when i'm already late`,
+      `unpopular opinion: quiet mornings on campus before everyone wakes up are elite`,
+    ],
+    afternoon: [
+      `why is alden library 4th floor either arctic tundra or 90 degrees with zero in between`,
+      `convinced my professor wrote this midterm purely out of spite ${slang}`,
+      `how did i spend three hours in a study room and only write two sentences`,
+      `group projects are just a social experiment to test my blood pressure`,
+      `anyone else's whole personality right now just caffeine and pending deadlines`,
+      `just overheard the wildest campus take in the union line and i can't stop laughing`,
+    ],
+    evening: [
+      `campus air right after sunset fixes at least 40% of my academic stress`,
+      `why does every single good idea hit me the exact second i'm supposed to start my essay`,
+      `debating between being productive tonight or ordering pizza and pretending tomorrow isn't real`,
+      `playlist on shuffle walking back to the dorms is genuinely therapy`,
+      `tell me why dinner at the dining hall hits different when you're actually starving`,
+      `who decided assignments should be due at 11:59pm instead of letting us live in peace`,
+    ],
+    late_night: [
+      `${clock.hhmm} brain deciding right now is the exact moment to reorganize my entire life`,
+      `sleep schedule officially deprecated. see y'all in the morning i guess`,
+      `nothing hits harder than overthinking a random conversation from 2022 at ${clock.hhmm}`,
+      `why is everyone suddenly a philosopher after midnight ${slang}`,
+      `still awake with 14 tabs open and zero intention of closing any of them`,
+      `late night dorm hallway silence feels like a completely different planet`,
+    ],
+  };
+
+  if (wantTextOnly(0.4)) {
+    const pool = textOnlyBySlot[slot];
+    return {
+      body: applyPersonaStyle(pick(pool, seed), persona),
+      post_format: "text",
+      image_prompt: null,
+      location_tag: null,
+      mood: "chill",
+    };
+  }
+
+  // =========================================================================
+  // 4. TIME-FAITHFUL PHOTO POSTS (100% matched to morning/afternoon/evening/late_night!)
+  // =========================================================================
+  const photoBySlot: Record<
+    TimeSlot,
+    Array<{ body: string; image_prompt: string; location_tag: string; cliques?: string[] }>
   > = {
-    chloe: [
+    morning: [
+      {
+        body: "morning pour-over before lecture. surviving on caffeine and vibes",
+        image_prompt: "Pour over coffee brewing calm cafe morning sunlight",
+        location_tag: "Foundry Roasters",
+      },
+      {
+        body: "morning pilates + oat matcha. keeping peace intact.",
+        image_prompt: "Bright minimalist pilates reformer studio morning sunlight",
+        location_tag: "Form Pilates Studio",
+        cliques: ["influencers"],
+      },
+      {
+        body: "iced latte keeping my last two braincells employed this morning",
+        image_prompt: "Iced latte coffee cup on sunny campus cafe quad table",
+        location_tag: "West Quad Café",
+      },
+      {
+        body: "early gym session done before campus even wakes up.",
+        image_prompt: "Gym workout equipment clean morning training",
+        location_tag: "Campus Rec Center",
+        cliques: ["drama"],
+      },
+      {
+        body: "sunny walk across north campus before first class",
+        image_prompt: "Autumn campus walkway morning sunlight trees",
+        location_tag: "North Campus Walk",
+      },
+    ],
+    afternoon: [
       {
         body: "if anyone sees me crying over calc II in the library mind your business fr",
         image_prompt: "Iced coffee and calculus notebook on wooden study table in library",
         location_tag: "Alden Library · 4F",
       },
       {
-        body: "iced latte keeping my last two braincells employed today",
-        image_prompt: "Iced latte coffee cup on sunny campus cafe quad table",
-        location_tag: "West Quad Café",
+        body: "quad sun finally came out today, whole campus out on the lawn",
+        image_prompt: "Sunny college campus quad students green grass afternoon",
+        location_tag: "Main Quad",
       },
-    ],
-    bella: [
       {
-        body: "golden hour walk across north campus + iced oat matcha ✨",
-        image_prompt: "Iced oat matcha cup on sunlit cafe table aesthetic golden light",
+        body: "quiet afternoon stop at chapter one between lectures ☕",
+        image_prompt: "Indie bookstore wooden shelves cozy afternoon light",
+        location_tag: "Chapter One Books",
+      },
+      {
+        body: "fourth floor library stacks are undefeated when you actually need to lock in",
+        image_prompt: "University library stacks wooden study tables books quiet",
+        location_tag: "Alden Library · 4F",
+      },
+      {
+        body: "redesigning my portfolio grid for the fourth time today lol",
+        image_prompt: "iPad design desk workspace stylus notebook aesthetic",
+        location_tag: "Design Studio",
+      },
+      {
+        body: "three hours of clean data in the lab today. rare win.",
+        image_prompt: "University science research lab clean modern bench",
+        location_tag: "Benson Research Lab",
+      },
+      {
+        body: "afternoon oat matcha reset before seminar ✨",
+        image_prompt: "Iced oat matcha cup on sunlit cafe table aesthetic",
         location_tag: "Oat & Bloom Matcha",
       },
-      {
-        body: "deleting this later maybe but campus walks hit different before sunset",
-        image_prompt: "Autumn golden hour campus walkway sunlight trees",
-        location_tag: "North Campus Walk",
-      },
     ],
-    theo: [
+    evening: [
       {
         body: "campus hits different right after sunset",
         image_prompt: "Sunset rooftop view over college town skyline golden dusk",
         location_tag: "West Terrace Rooftop",
       },
       {
-        body: "late balcony air before calling it a night",
-        image_prompt: "Quiet night balcony view overlooking glowing evening lights",
-        location_tag: "South Hall Balcony",
-      },
-    ],
-    maya: [
-      {
-        body: "3am flash sheet coming together. sleep is overrated anyway",
-        image_prompt: "Art sketchbook tattoo ink pen drawing under warm studio lamp",
-        location_tag: "Arts Annex Studio",
-      },
-      {
-        body: "rainy window + vinyl night in the studio",
-        image_prompt: "Rainy cafe window moody evening light cozy quiet",
-        location_tag: "Arts Annex Studio",
-      },
-    ],
-    matty: [
-      {
-        body: "late night slice run with the boys never misses 🍕",
-        image_prompt: "Late night pizza slices hangout table friends campus",
-        location_tag: "Sal's Late Night Slice",
-      },
-      {
-        body: "house lights already on for Friday, campus isn't ready",
-        image_prompt: "Backyard string lights evening house hangout party crowd",
-        location_tag: "Cedar St. House",
-      },
-    ],
-    victor: [
-      {
-        body: "early gym session + pre-market scan done before 8am.",
-        image_prompt: "Evening gym weights workout training clean minimalist",
-        location_tag: "Campus Rec Center",
-      },
-      {
-        body: "city dusk after seminar. stay focused.",
-        image_prompt: "City skyline dusk evening overlook clean photography",
-        location_tag: "Downtown Overlook",
-      },
-    ],
-    sofia: [
-      {
-        body: "quiet terrace sunset before evening reading.",
-        image_prompt: "Sunset rooftop terrace golden light calm aesthetic",
-        location_tag: "West Terrace Rooftop",
-      },
-    ],
-    gabe: [
-      {
-        body: "band practice ran late and the new chorus actually hits rn 🎸",
+        body: "band practice running into the evening and the new chorus actually hits rn 🎸",
         image_prompt: "Electric guitar amplifier garage practice room studio warm lights",
         location_tag: "Garage Practice Room",
       },
       {
-        body: "crate digging at spin & ink instead of doing my essay",
-        image_prompt: "Vinyl records crates indie record shop warm aesthetic",
-        location_tag: "Spin & Ink Records",
-      },
-    ],
-    lucas: [
-      {
-        body: "2am bug fix finally compiled. sleep schedule officially deprecated",
-        image_prompt: "Dual monitor coding setup dark desk mechanical keyboard night",
-        location_tag: "CS Lab · 2AM",
+        body: "evening slice run never misses 🍕",
+        image_prompt: "Pizza slices hangout table friends campus evening",
+        location_tag: "Sal's Late Night Slice",
       },
       {
-        body: "ranked queue warmed up, who's running duos",
-        image_prompt: "PC gaming desk setup monitor headset evening dorm",
-        location_tag: "North Dorm 4B",
+        body: "city dusk after seminar. clearing my head.",
+        image_prompt: "City skyline dusk evening overlook clean photography",
+        location_tag: "Downtown Overlook",
       },
-    ],
-    parker: [
       {
-        body: "prepping Saturday's campaign board, this plot twist is gonna wreck the party 🎲",
-        image_prompt: "D&D polyhedral dice notebooks wooden table rec room",
-        location_tag: "Rec Room Table 2",
-      },
-    ],
-    jade: [
-      {
-        body: "morning pilates + oat matcha. keeping peace intact.",
-        image_prompt: "Bright minimalist pilates reformer studio morning sunlight",
-        location_tag: "Form Pilates Studio",
-      },
-    ],
-    leo: [
-      {
-        body: "morning pour-over before 9am lecture. good luck on midterms y'all",
-        image_prompt: "Pour over coffee brewing calm cafe morning sunlight",
-        location_tag: "Foundry Roasters",
-      },
-    ],
-    nina: [
-      {
-        body: "fourth floor library stacks are undefeated when you actually need to lock in",
-        image_prompt: "University library stacks wooden study tables books quiet",
-        location_tag: "Alden Library · 4F",
-      },
-    ],
-    claire: [
-      {
-        body: "double espresso + rainy street outside elm st",
-        image_prompt: "Espresso bar cafe barista quiet indie coffee shop",
-        location_tag: "Elm St. Espresso",
+        body: "string lights already on over on cedar st, tonight's gonna be loud",
+        image_prompt: "Backyard string lights evening house hangout party crowd",
+        location_tag: "Cedar St. House",
       },
       {
         body: "re-watching an old 35mm favorite at the bijou tonight",
         image_prompt: "Indie art house movie cinema theater warm glow",
         location_tag: "Bijou Indie Cinema",
       },
-    ],
-    ezra: [
       {
-        body: "35mm roll from last night's walk down college ave",
-        image_prompt: "35mm film camera street night photography candid flash",
-        location_tag: "College Ave",
-      },
-    ],
-    lauren: [
-      {
-        body: "quiet afternoon stop at chapter one before class ☕",
-        image_prompt: "Indie bookstore wooden shelves cozy afternoon light",
-        location_tag: "Chapter One Books",
-      },
-    ],
-    trey: [
-      {
-        body: "testing a new transition for Friday's basement set 🎧",
+        body: "testing a new transition for tonight's basement set 🎧",
         image_prompt: "DJ decks club booth night lighting electronic music",
         location_tag: "The Basement Lounge",
       },
     ],
-    mel: [
+    late_night: [
       {
-        body: "redesigning my portfolio grid for the fourth time today lol",
-        image_prompt: "iPad design desk workspace stylus notebook aesthetic",
-        location_tag: "Design Studio",
+        body: `${clock.hhmm} flash sheet coming together. sleep is overrated anyway`,
+        image_prompt: "Art sketchbook tattoo ink pen drawing under warm studio lamp",
+        location_tag: "Arts Annex Studio",
       },
-    ],
-    helena: [
       {
-        body: "three hours of clean data in the lab today. rare win.",
-        image_prompt: "University science research lab clean modern bench",
-        location_tag: "Benson Research Lab",
+        body: "late bug fix finally compiled. sleep schedule officially deprecated",
+        image_prompt: "Dual monitor coding setup dark desk mechanical keyboard night",
+        location_tag: "CS Lab · Late Night",
       },
-    ],
-    brody: [
       {
-        body: "quad sun finally came out today, whole crew out on the lawn",
-        image_prompt: "Sunny college campus quad students green grass afternoon",
-        location_tag: "Main Quad",
+        body: "quiet balcony air before finally calling it a night",
+        image_prompt: "Quiet night balcony view overlooking glowing evening lights",
+        location_tag: "South Hall Balcony",
       },
-    ],
-    cole: [
       {
-        body: "late session at the rec center. clearing my head.",
-        image_prompt: "Gym evening workout equipment moody lighting",
-        location_tag: "Campus Rec Center",
+        body: "35mm roll from walking down college ave after midnight",
+        image_prompt: "35mm film camera street night photography candid flash",
+        location_tag: "College Ave",
       },
-    ],
-    camila: [
       {
-        body: "prepping mock trial cross-examination notes with way too much caffeine",
-        image_prompt: "Law study notes highlighters open books library desk",
-        location_tag: "Commons Study Hall",
+        body: "rainy window + vinyl night instead of sleeping",
+        image_prompt: "Rainy cafe window moody night light cozy quiet",
+        location_tag: "Elm St. Espresso",
+      },
+      {
+        body: "late ranked queue warmed up, who's still awake for duos",
+        image_prompt: "PC gaming desk setup monitor headset night dorm",
+        location_tag: "North Dorm 4B",
       },
     ],
   };
 
-  const pool = slotPosts[persona.id] || [
-    {
-      body: `quiet ${user.current_slot.replace("_", " ")} around campus`,
-      image_prompt: `Candid campus ${user.current_slot.replace("_", " ")} coffee walk`,
-      location_tag: "Main Quad",
-    },
-  ];
-  const chosen = pick(pool, hashText(persona.id + user.current_day + Date.now()));
+  const slotPool = photoBySlot[slot];
+  const cliquePreferred = slotPool.filter((e) => !e.cliques || e.cliques.includes(persona.clique));
+  const pool = cliquePreferred.length > 0 ? cliquePreferred : slotPool;
+  const chosen = pick(pool, seed);
   return {
     body: applyPersonaStyle(chosen.body, persona),
+    post_format: "photo",
+    photo_subject: "scene",
     image_prompt: chosen.image_prompt,
     location_tag: chosen.location_tag,
     mood: "chill",

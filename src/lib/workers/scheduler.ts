@@ -1,7 +1,8 @@
 import { dbQuery, dbQueryOne, dbTransaction } from "../db/client";
 import { ensureDbReady } from "../db/migrate";
 import type { UserRow } from "../db/session";
-import { advanceTimeSlot, type PersonaRow, type TimeSlot } from "../personas/metadata";
+import { type PersonaRow } from "../personas/metadata";
+import { computeCalendarDayDelta, getCampusClockSnapshot } from "../time/campus-clock";
 import { emitRealtimeEvent } from "../realtime/bus";
 import { executeScheduledJob, type ScheduledJobRow } from "./handlers";
 import { createAutonomousBotPost, refreshCampusStoriesAndNotes } from "./lazy-feed";
@@ -177,23 +178,21 @@ export async function simulateCampusTime(
   const user = await dbQueryOne<UserRow>("SELECT * FROM users WHERE id = $1", [userId]);
   if (!user) throw new Error("User not found");
 
-  let nextDay = user.current_day;
-  let nextSlot: TimeSlot = user.current_slot;
-
-  if (mode === "slot") {
-    const stepped = advanceTimeSlot(user.current_day, user.current_slot);
-    nextDay = stepped.day;
-    nextSlot = stepped.slot;
-  } else {
-    nextDay = user.current_day + 1;
-    nextSlot = user.current_slot;
-  }
+  const prevOffset = user.clock_offset_minutes ?? 0;
+  const deltaMinutes = mode === "slot" ? 360 : 1440;
+  const nextOffset = prevOffset + deltaMinutes;
+  const nextClock = getCampusClockSnapshot(nextOffset, user.current_day);
+  const dayDelta =
+    mode === "day" ? 1 : computeCalendarDayDelta(prevOffset, deltaMinutes);
+  const nextDay = user.current_day + dayDelta;
+  const nextSlot = nextClock.slot;
 
   const updatedUser = await dbQueryOne<UserRow>(
     mode === "day"
       ? `UPDATE users
          SET current_day = $2,
              current_slot = $3,
+             clock_offset_minutes = $4,
              energy = max_energy,
              energy_reset_at = NOW(),
              last_active_at = NOW()
@@ -202,14 +201,20 @@ export async function simulateCampusTime(
       : `UPDATE users
          SET current_day = $2,
              current_slot = $3,
+             clock_offset_minutes = $4,
              energy = LEAST(max_energy, energy + 5),
              last_active_at = NOW()
          WHERE id = $1
          RETURNING *`,
-    [user.id, nextDay, nextSlot]
+    [user.id, nextDay, nextSlot, nextOffset]
   );
 
-  const activeUser = updatedUser ?? { ...user, current_day: nextDay, current_slot: nextSlot };
+  const activeUser = updatedUser ?? {
+    ...user,
+    current_day: nextDay,
+    current_slot: nextSlot,
+    clock_offset_minutes: nextOffset,
+  };
 
   // 1. Flush any due/pending background jobs (comments, gossip leaks, queued DMs)
   const flushedJobs = await flushPendingJobsForUser(activeUser.id, 15);

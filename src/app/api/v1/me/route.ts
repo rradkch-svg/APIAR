@@ -3,7 +3,7 @@ import { z } from "zod";
 import { dbQueryOne, getDbDriverType } from "@/lib/db/client";
 import { getActiveUser, type UserRow } from "@/lib/db/session";
 import { getEffectiveLlmMode, getRuntimeConfig } from "@/lib/config/runtime";
-import { TIME_SLOT_META } from "@/lib/personas/metadata";
+import { getCampusClockSnapshot } from "@/lib/time/campus-clock";
 import { startBackgroundWorkers } from "@/lib/workers/scheduler";
 
 const updateProfileSchema = z.object({
@@ -115,8 +115,14 @@ export async function GET() {
         ),
       ]);
 
+    const clock = getCampusClockSnapshot(user.clock_offset_minutes ?? 0, user.current_day);
+
     return NextResponse.json({
-      user,
+      user: {
+        ...user,
+        current_slot: clock.slot,
+        clock_offset_minutes: user.clock_offset_minutes ?? 0,
+      },
       needs_onboarding: false,
       followers_count: Number(followStats?.followers ?? 0),
       following_count: Number(followStats?.following ?? 0),
@@ -126,7 +132,7 @@ export async function GET() {
       unread_total: Number(unreadRow?.total ?? 0),
       gossip_events_count: Number(gossipCountRow?.count ?? 0),
       active_world_events_count: Number(pendingInvitesRow?.count ?? 0),
-      slot_meta: TIME_SLOT_META[user.current_slot],
+      slot_meta: clock.slotMeta,
       runtime: {
         llm_mode: llm.mode,
         llm_provider: llm.provider,

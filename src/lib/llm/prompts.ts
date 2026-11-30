@@ -1,5 +1,6 @@
 import type { PersonaRow, TimeSlot } from "../personas/metadata";
 import { TIME_SLOT_META } from "../personas/metadata";
+import { getCampusClockSnapshot } from "../time/campus-clock";
 import type { UserRow } from "../db/session";
 import { getMediaUnlockTier } from "../media/tiers";
 
@@ -150,7 +151,7 @@ Voice profile (for voice notes): ${JSON.stringify(persona.voice_profile)}
 Visual anchor (for photos/videos): ${persona.visual_anchor}
 ${secretsLine}
 
-CURRENT CAMPUS TIME: Day ${user.current_day} — ${slotInfo.label} (${slotInfo.timeRange}, vibe: ${slotInfo.ambientMood})
+CURRENT CAMPUS CLOCK: ${getCampusClockSnapshot(user.clock_offset_minutes ?? 0, user.current_day).hhmm} (Day ${user.current_day} — ${slotInfo.label}, vibe: ${slotInfo.ambientMood}). ALWAYS stay strictly faithful to this exact clock time (never mention 3am if it's morning or morning coffee if it's midnight).
 
 CURRENT RELATIONSHIP WITH USER (${user.display_name}, ${user.handle}, bio: "${user.bio || "empty"}", context: ${user.context_tag}):
 - Affinity: ${state.affinity}/100 (${state.relationship_stage})
@@ -266,19 +267,77 @@ export function buildBotPostPrompt(params: {
   persona: PersonaRow;
   user: UserRow;
   contextHint?: string;
+  userState?: (PersonaStateContext & { is_rival?: boolean; dm_turns_count?: number }) | null;
+  recentMemories?: MemoryPromptItem[];
+  recentReason?: string | null;
+  edges?: Array<{
+    target_id: string;
+    target_name: string;
+    target_handle: string;
+    relation_type: string;
+    affinity: number;
+    friction: number;
+    shared_lore: string;
+  }>;
+  forceFormat?: "photo" | "text";
 }): string {
-  const slotInfo = TIME_SLOT_META[params.user.current_slot as TimeSlot] ?? TIME_SLOT_META.afternoon;
+  const clock = getCampusClockSnapshot(params.user.clock_offset_minutes ?? 0, params.user.current_day);
+  const slotInfo = TIME_SLOT_META[clock.slot] ?? TIME_SLOT_META.afternoon;
+
+  const st = params.userState;
+  const userFeelingBlock = st
+    ? `\nYOUR CURRENT FEELINGS ABOUT ${params.user.display_name} (${params.user.handle}):
+- Stage: ${st.relationship_stage} | Affinity: ${st.affinity}/100 | Trust: ${st.trust}/100 | Tension: ${st.romantic_tension}/100 | Mood: ${st.current_mood} | Rival: ${Boolean(st.is_rival)}
+- Private thought: "${st.internal_thought}"
+${params.recentReason ? `- Recent trigger/incident involving them: ${params.recentReason}` : ""}
+${params.recentMemories && params.recentMemories.length > 0 ? `- Memories about them:\n${params.recentMemories.slice(0, 4).map((m) => `  * ${m.fact}`).join("\n")}` : ""}`
+    : "";
+
+  const edgesBlock =
+    params.edges && params.edges.length > 0
+      ? `\nYOUR REAL RELATIONSHIPS WITH OTHER CAMPUS STUDENTS:\n${params.edges
+          .slice(0, 4)
+          .map(
+            (e) =>
+              `- ${e.target_name} (${e.target_handle}): ${e.relation_type}, affinity ${e.affinity}, friction ${e.friction} ("${e.shared_lore}")`
+          )
+          .join("\n")}`
+      : "";
+
+  const formatDirective =
+    params.forceFormat === "text"
+      ? `FORMAT REQUIREMENT: Make this a TEXT-ONLY post (post_format: "text", image_prompt: null).`
+      : params.forceFormat === "photo"
+        ? `FORMAT REQUIREMENT: Make this a PHOTO post (post_format: "photo"). Choose photo_subject: "selfie" if it's a personal/emotional/shady caption on your own photo, or "scene" for a campus moment.`
+        : `FORMAT CHOICE: Decide naturally between post_format: "text" (text-only thought/rant/subtweet, ~35% of posts, image_prompt: null) OR post_format: "photo" (~65% of posts, with photo_subject: "selfie" or "scene").`;
+
   return `You are ${params.persona.display_name} (${params.persona.handle}), ${params.persona.archetype}.
 Personality: ${params.persona.personality_prompt}
 Typing style: ${JSON.stringify(params.persona.typing_style)}
 Visual aesthetic: ${params.persona.visual_anchor}
-Current Campus Time: Day ${params.user.current_day} — ${slotInfo.label} (${slotInfo.ambientMood}).
-${params.contextHint ? `Context/Topic: ${params.contextHint}` : "Create an authentic Instagram photo post about your real campus moment right now — coffee run, library grind, rooftop dusk, studio art, band rehearsal, late-night setup, or subtle campus life."}
+EXACT CAMPUS CLOCK RIGHT NOW: ${clock.hhmm} (Day ${clock.day} · ${slotInfo.label} · ${slotInfo.ambientMood}).
+CRITICAL CLOCK RULE: Your post MUST match ${clock.hhmm} (${slotInfo.label}). Never reference 3am in the morning, sunset at 10am, or morning classes at midnight!
+${userFeelingBlock}${edgesBlock}
 
-Provide:
-- body: concise, natural Instagram caption (under 180 chars) in your exact typing style
-- image_prompt: vivid description of the candid smartphone photograph you're posting (real-world scene, natural lighting, no text overlays)
-- location_tag: realistic short campus spot name (e.g., "West Quad Café", "Alden Library · 4F", "West Terrace Rooftop")
+${formatDirective}
+${
+  params.contextHint
+    ? `Context/Topic: ${params.contextHint}`
+    : `Choose ONE authentic college social post angle naturally:
+1) Feelings about ${params.user.display_name} (ONLY if you actually have history/feelings):
+   - If mildly annoyed/suspicious/disliking them: post a realistic SUBTWEET / indirect shade WITHOUT naming them (either text-only OR a selfie/photo of yourself with the subtle shade in the caption referencing what bothered you!).
+   - If you strongly dislike them / rival / they really messed up: you can drop a DIRECT callout mentioning ${params.user.handle} (text-only or selfie + caption).
+   - If you like them / close / crush: post a subtle soft indirect or warm shoutout.
+2) Feelings/drama/hype about ONE of the other students in your graph edges (subtle shade if high friction, banter/appreciation if high affinity).
+3) Unrelated everyday campus life (classes, coffee, music, hot takes, weather, study burnout, random 2am thoughts — completely independent of relationships!).`
+}
+
+Provide JSON:
+- body: authentic post text / caption (under 220 chars) in your exact typing style
+- post_format: "photo" or "text"
+- photo_subject: "selfie" or "scene" (when post_format is "photo")
+- image_prompt: vivid candid smartphone photo description (or null if post_format is "text")
+- location_tag: short campus spot (or null for casual text-only thoughts)
 
 Return ONLY valid JSON matching the schema.`;
 }
@@ -287,11 +346,12 @@ export function buildBotStoryPrompt(params: {
   persona: PersonaRow;
   user: UserRow;
 }): string {
-  const slotInfo = TIME_SLOT_META[params.user.current_slot as TimeSlot] ?? TIME_SLOT_META.afternoon;
+  const clock = getCampusClockSnapshot(params.user.clock_offset_minutes ?? 0, params.user.current_day);
+  const slotInfo = TIME_SLOT_META[clock.slot] ?? TIME_SLOT_META.afternoon;
   return `You are ${params.persona.display_name} (${params.persona.handle}), ${params.persona.archetype}.
 Personality: ${params.persona.personality_prompt}
 Typing style: ${JSON.stringify(params.persona.typing_style)}
-Current Campus Time: Day ${params.user.current_day} — ${slotInfo.label} (${slotInfo.ambientMood}).
+EXACT CAMPUS CLOCK RIGHT NOW: ${clock.hhmm} (Day ${clock.day} · ${slotInfo.label} · ${slotInfo.ambientMood}). Match this exact time of day strictly!
 
 Create a casual 24-hour Instagram Story update you'd snap on campus right now:
 - caption: ultra-short overlay caption (under 75 chars, authentic lowercase/slang if fitting)
@@ -305,10 +365,11 @@ export function buildBotNotePrompt(params: {
   persona: PersonaRow;
   user: UserRow;
 }): string {
-  const slotInfo = TIME_SLOT_META[params.user.current_slot as TimeSlot] ?? TIME_SLOT_META.afternoon;
+  const clock = getCampusClockSnapshot(params.user.clock_offset_minutes ?? 0, params.user.current_day);
+  const slotInfo = TIME_SLOT_META[clock.slot] ?? TIME_SLOT_META.afternoon;
   return `You are ${params.persona.display_name} (${params.persona.handle}), ${params.persona.archetype}.
 Typing style: ${JSON.stringify(params.persona.typing_style)}
-Current Campus Time: Day ${params.user.current_day} — ${slotInfo.label} (${slotInfo.ambientMood}).
+EXACT CAMPUS CLOCK RIGHT NOW: ${clock.hhmm} (Day ${clock.day} · ${slotInfo.label} · ${slotInfo.ambientMood}). Match this exact time of day strictly!
 
 Write ONE ultra-short Instagram DM Note (strictly <= 55 characters) — a random passing college thought, song mood, study complaint, or quick campus status.
 Return ONLY valid JSON matching the schema.`;
@@ -322,6 +383,7 @@ export function buildProactiveDmPrompt(params: {
   memories: MemoryPromptItem[];
   recentHistory?: Array<{ sender_type: string; body: string }>;
 }): string {
+  const clock = getCampusClockSnapshot(params.user.clock_offset_minutes ?? 0, params.user.current_day);
   const mediaTier = getMediaUnlockTier(params.state.affinity, params.state.romantic_tension);
   const distanceDirective = buildSocialDistanceDirective(params.persona, params.state);
   const recentText =
@@ -337,7 +399,7 @@ Personality: ${params.persona.personality_prompt}
 Typing style: ${JSON.stringify(params.persona.typing_style)}
 Visual anchor: ${params.persona.visual_anchor}
 User: ${params.user.display_name} (affinity ${params.state.affinity}/100, trust ${params.state.trust}/100, stage ${params.state.relationship_stage}, mood ${params.state.current_mood}).
-Campus time: Day ${params.user.current_day} (${params.user.current_slot}).
+EXACT CAMPUS CLOCK RIGHT NOW: ${clock.hhmm} (Day ${clock.day} · ${clock.slotMeta.label}). Match this exact hour naturally!
 
 ${distanceDirective}
 

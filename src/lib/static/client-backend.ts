@@ -9,6 +9,11 @@ import {
   type PersonaRow,
   type TimeSlot,
 } from "@/lib/personas/metadata";
+import {
+  computeCalendarDayDelta,
+  getCampusClockSnapshot,
+  getSlotFromHour,
+} from "@/lib/time/campus-clock";
 import type { UserRow } from "@/lib/db/session";
 import { enforceMediaAttachmentPolicy, getMediaUnlockTier } from "@/lib/media/tiers";
 import {
@@ -424,16 +429,74 @@ function updatePersonaState(
   return updated;
 }
 
-function createBotPost(store: StaticStore, persona: PersonaRow, createdOffsetMs = 0): StoredPost {
+function createBotPost(
+  store: StaticStore,
+  persona: PersonaRow,
+  createdOffsetMs = 0,
+  opts?: { recentReason?: string | null; forceFormat?: "photo" | "text" }
+): StoredPost {
   const user = store.user!;
   const recentUrls = store.posts.slice(0, 12).map((p) => p.image_url || "").filter(Boolean);
-  const generated = mockBotPost({ persona, user });
-  const picked = pickStaticCampusPhoto({
+  const st = store.states[persona.id] || null;
+  const recentMemories = store.memories
+    .filter((m) => m.persona_id === persona.id)
+    .slice(0, 5)
+    .map((m) => ({
+      fact: m.fact,
+      category: m.category,
+      source_type: m.source_type,
+      leaked_by_persona: m.leaked_by_persona,
+    }));
+  const edges = EDGE_SEEDS.filter((e) => e.source_id === persona.id)
+    .sort((a, b) => b.friction - a.friction || Math.abs(b.affinity) - Math.abs(a.affinity))
+    .slice(0, 5)
+    .map((e) => ({
+      target_id: e.target_id,
+      target_name: PERSONA_MAP[e.target_id]?.display_name || e.target_id,
+      target_handle: PERSONA_MAP[e.target_id]?.handle || `@${e.target_id}`,
+      relation_type: e.relation_type,
+      affinity: e.affinity,
+      friction: e.friction,
+      shared_lore: e.shared_lore,
+    }));
+
+  const generated = mockBotPost({
     persona,
-    prompt: generated.image_prompt || generated.body,
-    sceneKind: "post",
-    excludeUrls: recentUrls,
+    user,
+    userState: st
+      ? {
+          affinity: st.affinity,
+          trust: st.trust,
+          romantic_tension: st.romantic_tension,
+          current_mood: st.current_mood,
+          internal_thought: st.internal_thought,
+          relationship_stage: st.relationship_stage,
+          is_rival: st.is_rival,
+          dm_turns_count: st.dm_turns_count,
+        }
+      : null,
+    recentMemories,
+    recentReason: opts?.recentReason ?? null,
+    edges,
+    forceFormat: opts?.forceFormat,
   });
+
+  const isTextOnly = generated.post_format === "text";
+  let imageUrl: string | null = null;
+  let mediaUrls: string[] = [];
+  let locationTag: string | null = generated.location_tag ?? null;
+
+  if (!isTextOnly) {
+    const picked = pickStaticCampusPhoto({
+      persona,
+      prompt: generated.image_prompt || generated.body,
+      sceneKind: generated.photo_subject === "selfie" ? "selfie" : "post",
+      excludeUrls: recentUrls,
+    });
+    imageUrl = picked.imageUrl;
+    mediaUrls = [picked.imageUrl];
+    locationTag = generated.location_tag ?? picked.location;
+  }
 
   // Pick 2-3 authentic campus likers from persona's friends
   const friendIds = EDGE_SEEDS.filter((e) => e.source_id === persona.id && e.affinity > 0)
@@ -452,9 +515,9 @@ function createBotPost(store: StaticStore, persona: PersonaRow, createdOffsetMs 
     author_type: "persona",
     author_persona_id: persona.id,
     body: generated.body,
-    image_url: picked.imageUrl,
-    media_urls: [picked.imageUrl],
-    location_tag: picked.location,
+    image_url: imageUrl,
+    media_urls: mediaUrls,
+    location_tag: locationTag,
     audience: "campus",
     liked_by_user: false,
     liked_by_personas: likers,
@@ -540,9 +603,11 @@ async function tryLiveBrowserLlmDm(
   const eff = effectiveRuntime(settings);
   if (eff.llm_mode === "mock") return null;
 
+  const clock = getCampusClockSnapshot(user.clock_offset_minutes ?? 0, user.current_day);
   const sysPrompt = `You are ${persona.display_name} (${persona.handle}), a college student on Vela campus social app.
 Archetype: ${persona.archetype}. Bio: ${persona.bio}.
 Style: ${persona.personality_prompt}
+Exact Campus Clock right now: ${clock.hhmm} (Day ${clock.day} · ${clock.slotMeta.label} · ${clock.slotMeta.ambientMood}). Always stay faithful to this exact time of day.
 Relationship with ${user.display_name} (${user.handle}): stage=${state.relationship_stage}, affinity=${state.affinity}/100, trust=${state.trust}/100.
 Keep replies ultra-natural like real Instagram DMs (1-2 short casual bubbles, lowercase if your style is lowercase).
 Return ONLY valid JSON: {"bubbles":["..."],"mood":"chill"}`;
@@ -938,9 +1003,15 @@ export async function handleStaticApiRequest(
     if (!store.user) {
       return jsonRes({ user: null, needs_onboarding: true, runtime: rt });
     }
+    const clock = getCampusClockSnapshot(store.user.clock_offset_minutes ?? 0, store.user.current_day);
+    store.user.current_slot = clock.slot;
     const states = Object.values(store.states);
     return jsonRes({
-      user: store.user,
+      user: {
+        ...store.user,
+        current_slot: clock.slot,
+        clock_offset_minutes: store.user.clock_offset_minutes ?? 0,
+      },
       needs_onboarding: false,
       followers_count: states.filter((s) => s.persona_follows_back).length,
       following_count: states.filter((s) => s.user_follows).length,
@@ -954,7 +1025,7 @@ export async function handleStaticApiRequest(
           (we.status === "pending" || we.status === "accepted") &&
           (we.event_type === "invite" || we.event_type === "emotional_hook")
       ).length,
-      slot_meta: TIME_SLOT_META[store.user.current_slot],
+      slot_meta: clock.slotMeta,
       runtime: rt,
     });
   }
@@ -988,6 +1059,8 @@ export async function handleStaticApiRequest(
 
     const fresh = emptyStore();
     fresh.settings = store.settings;
+    const initialHour =
+      typeof body.client_hour === "number" ? body.client_hour : new Date().getHours();
     fresh.user = {
       id: uid(),
       handle: cleanHandle,
@@ -1001,7 +1074,8 @@ export async function handleStaticApiRequest(
       plan_tier: "free",
       gold_balance: 0,
       current_day: 1,
-      current_slot: "afternoon",
+      current_slot: getSlotFromHour(initialHour),
+      clock_offset_minutes: 0,
       last_active_at: nowIso(),
       created_at: nowIso(),
     };
@@ -1028,12 +1102,21 @@ export async function handleStaticApiRequest(
       };
     }
 
-    const starterIds = ["chloe", "theo", "bella", "lucas", "maya"];
+    const starterSpec: Array<{ id: string; format: "photo" | "text" }> = [
+      { id: "chloe", format: "photo" },
+      { id: "nina", format: "text" },
+      { id: "theo", format: "photo" },
+      { id: "bella", format: "photo" },
+      { id: "lucas", format: "text" },
+      { id: "maya", format: "photo" },
+    ];
     const starterPosts: Record<string, StoredPost> = {};
-    starterIds.forEach((pid, idx) => {
-      const persona = PERSONA_MAP[pid];
+    starterSpec.forEach((item, idx) => {
+      const persona = PERSONA_MAP[item.id];
       if (persona) {
-        starterPosts[pid] = createBotPost(fresh, persona, -(idx + 1) * 25 * 60 * 1000);
+        starterPosts[item.id] = createBotPost(fresh, persona, -(idx + 1) * 20 * 60 * 1000, {
+          forceFormat: item.format,
+        });
       }
     });
 
@@ -1827,20 +1910,25 @@ export async function handleStaticApiRequest(
         persona_added_close_friend: Boolean(st?.persona_added_close_friend),
         dm_turns_count: st?.dm_turns_count ?? 0,
         last_interaction_at: st?.last_interaction_at ?? null,
-        is_online: isPersonaOnline(p.activity_schedule, user.current_slot),
+        is_online: isPersonaOnline(
+          p.activity_schedule,
+          getCampusClockSnapshot(user.clock_offset_minutes ?? 0, user.current_day).slot,
+          getCampusClockSnapshot(user.clock_offset_minutes ?? 0, user.current_day).hour
+        ),
         media_tier: getMediaUnlockTier(st?.affinity ?? 0, st?.romantic_tension ?? 0),
         memories: store.memories.filter((m) => m.persona_id === p.id).slice(0, 12),
         connections,
       };
     }).sort((a, b) => b.affinity - a.affinity || a.display_name.localeCompare(b.display_name));
 
+    const crewClock = getCampusClockSnapshot(user.clock_offset_minutes ?? 0, user.current_day);
     return jsonRes({
       crew,
       gossip_events: store.gossip.slice(0, 20),
       total_personas: crew.length,
       total_edges: EDGE_SEEDS.length,
       current_day: user.current_day,
-      current_slot: user.current_slot,
+      current_slot: crewClock.slot,
     });
   }
 
@@ -2002,7 +2090,11 @@ export async function handleStaticApiRequest(
         has_active_hook: store.worldEvents.some(
           (we) => we.persona_id === p.id && we.event_type === "emotional_hook" && we.status === "pending"
         ),
-        is_online: isPersonaOnline(p.activity_schedule, user.current_slot),
+        is_online: isPersonaOnline(
+          p.activity_schedule,
+          getCampusClockSnapshot(user.clock_offset_minutes ?? 0, user.current_day).slot,
+          getCampusClockSnapshot(user.clock_offset_minutes ?? 0, user.current_day).hour
+        ),
         media_tier: getMediaUnlockTier(st?.affinity ?? 0, st?.romantic_tension ?? 0),
       };
     }).sort((a, b) => {
@@ -2015,7 +2107,8 @@ export async function handleStaticApiRequest(
       return b.affinity - a.affinity;
     });
 
-    return jsonRes({ threads, current_day: user.current_day, current_slot: user.current_slot });
+    const dmsClock = getCampusClockSnapshot(user.clock_offset_minutes ?? 0, user.current_day);
+    return jsonRes({ threads, current_day: user.current_day, current_slot: dmsClock.slot });
   }
 
   // 12. GET /api/v1/dms/:persona_id
@@ -2032,6 +2125,7 @@ export async function handleStaticApiRequest(
     const messages = store.messages.filter((m) => m.persona_id === personaId).slice(-60);
     const worldEvents = store.worldEvents.filter((we) => we.persona_id === personaId).slice(0, 10);
     const memories = store.memories.filter((m) => m.persona_id === personaId).slice(0, 12);
+    const threadClock = getCampusClockSnapshot(user.clock_offset_minutes ?? 0, user.current_day);
 
     return jsonRes({
       persona: {
@@ -2047,7 +2141,7 @@ export async function handleStaticApiRequest(
         voice_profile: persona.voice_profile,
         visual_anchor: persona.visual_anchor,
         typing_style: persona.typing_style,
-        is_online: isPersonaOnline(persona.activity_schedule, user.current_slot),
+        is_online: isPersonaOnline(persona.activity_schedule, threadClock.slot, threadClock.hour),
       },
       state: st || {
         affinity: 0,
@@ -2070,7 +2164,7 @@ export async function handleStaticApiRequest(
       world_events: worldEvents,
       memories,
       current_day: user.current_day,
-      current_slot: user.current_slot,
+      current_slot: threadClock.slot,
     });
   }
 
@@ -2222,6 +2316,33 @@ export async function handleStaticApiRequest(
 
     if (mockOut.gossip_candidate && mockOut.gossip_candidate.juiciness >= 6) {
       triggerGossipCascade(store, persona.id, mockOut.gossip_candidate.summary, mockOut.gossip_candidate.juiciness);
+    }
+
+    // Reactive campus post: if user annoyed them, screenshotted, or triggered tension,
+    // persona posts a realistic indireta (subtweet) or direta (callout) on the Feed!
+    if (
+      messageType === "screenshot_alert" ||
+      mockOut.affinity_delta <= -2 ||
+      updatedState.current_mood === "annoyed" ||
+      updatedState.current_mood === "jealous"
+    ) {
+      const reason = messageType === "screenshot_alert" ? "screenshot" : "negative_dm";
+      if (mockOut.affinity_delta <= -4 && updatedState.affinity <= 5) {
+        updatedState.is_rival = true;
+        updatedState.relationship_stage = "rival";
+      }
+      setTimeout(() => {
+        const s = loadStore();
+        if (!s.user) return;
+        createBotPost(s, persona, 0, { recentReason: reason });
+        saveStore(s);
+        emitEvent("world:update", { reason: "reactive_bot_post" });
+        emitEvent("notification:push", {
+          title: persona.display_name,
+          body: "just posted on the campus feed.",
+          route: "/feed",
+        });
+      }, scaledDelay(4500, 1500));
     }
 
     saveStore(store);
@@ -2491,6 +2612,7 @@ export async function handleStaticApiRequest(
         };
         store.messages.push(falloutMsg);
         emitEvent("dm:bubble", { persona_id: flakedPersona.id, message: falloutMsg });
+        createBotPost(store, flakedPersona, 0, { recentReason: "flaked" });
       }
     }
 
@@ -2506,18 +2628,20 @@ export async function handleStaticApiRequest(
     const body = await readJsonBody(init);
     const mode: "day" | "slot" = body.mode === "slot" ? "slot" : "day";
 
-    if (mode === "day") {
-      user.current_day += 1;
+    const prevOffset = user.clock_offset_minutes ?? 0;
+    const deltaMinutes = mode === "slot" ? 360 : 1440;
+    const nextOffset = prevOffset + deltaMinutes;
+    const dayDelta = mode === "day" ? 1 : computeCalendarDayDelta(prevOffset, deltaMinutes);
+    const nextClock = getCampusClockSnapshot(nextOffset, user.current_day + dayDelta);
+
+    user.clock_offset_minutes = nextOffset;
+    user.current_day = user.current_day + dayDelta;
+    user.current_slot = nextClock.slot;
+    if (mode === "day" || dayDelta > 0) {
       user.energy = user.max_energy;
       user.energy_reset_at = nowIso();
     } else {
-      const next = advanceTimeSlot(user.current_day, user.current_slot);
-      if (next.day > user.current_day) {
-        user.energy = user.max_energy;
-        user.energy_reset_at = nowIso();
-      }
-      user.current_day = next.day;
-      user.current_slot = next.slot;
+      user.energy = Math.min(user.max_energy, user.energy + 5);
     }
 
     // Resolve accepted invites whose slot has passed
@@ -2530,15 +2654,43 @@ export async function handleStaticApiRequest(
       }
     }
 
-    // Create 2 fresh campus posts + refresh stories/notes
-    const createdPosts: string[] = [];
-    for (let i = 0; i < 2; i++) {
-      const p = PERSONA_ROWS[(user.current_day * 5 + i * 7) % PERSONA_ROWS.length];
-      if (p) {
-        const post = createBotPost(store, p, -i * 1000);
-        createdPosts.push(post.id);
+    // Create 2 fresh campus posts faithfully from personas who are awake at this exact clock hour
+    // (prioritizing anyone with strong feelings/mood toward the user so indiretas/shoutouts surface naturally!)
+    const awakePersonas = PERSONA_ROWS.filter((p) =>
+      isPersonaOnline(p.activity_schedule, nextClock.slot, nextClock.hour)
+    );
+    const pool = awakePersonas.length >= 2 ? awakePersonas : PERSONA_ROWS;
+    const emotionallyActive = pool.filter((p) => {
+      const st = store.states[p.id];
+      return (
+        st &&
+        (st.current_mood === "annoyed" ||
+          st.current_mood === "jealous" ||
+          st.current_mood === "suspicious" ||
+          st.is_rival ||
+          st.affinity >= 45 ||
+          st.romantic_tension >= 35)
+      );
+    });
+
+    const chosenPosters: PersonaRow[] = [];
+    if (emotionallyActive.length > 0) {
+      chosenPosters.push(emotionallyActive[(user.current_day + nextClock.hour) % emotionallyActive.length]);
+    }
+    for (let i = 0; chosenPosters.length < 2 && i < pool.length; i++) {
+      const cand = pool[(user.current_day * 5 + nextClock.hour + i * 3) % pool.length];
+      if (cand && !chosenPosters.some((c) => c.id === cand.id)) {
+        chosenPosters.push(cand);
       }
     }
+
+    const createdPosts: string[] = [];
+    chosenPosters.forEach((p, idx) => {
+      const post = createBotPost(store, p, -idx * 1000, {
+        forceFormat: idx === 1 ? "text" : undefined,
+      });
+      createdPosts.push(post.id);
+    });
     ensureCampusStoriesAndNotes(store, 6);
 
     // Tier-gated World Director: invite or spontaneous ping for personas the user has built affinity with

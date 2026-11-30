@@ -145,8 +145,10 @@ async function run() {
     }>;
   }>("/api/v1/feed");
   assert.equal(feedRes.status, 200);
-  assert.ok(feedRes.data.posts.length >= 5, "Expected >=5 seeded campus photo posts");
-  for (const p of feedRes.data.posts) {
+  assert.ok(feedRes.data.posts.length >= 5, "Expected >=5 seeded campus posts");
+  const photoPosts = feedRes.data.posts.filter((p) => Boolean(p.image_url));
+  assert.ok(photoPosts.length >= 3, "Expected >=3 seeded campus photo posts");
+  for (const p of photoPosts) {
     assert.ok(p.image_url && !p.image_url.includes("mock-scene") && !p.image_url.endsWith(".svg"), `Post ${p.id} must have real photo, got ${p.image_url}`);
   }
   const firstBotPost = feedRes.data.posts[0];

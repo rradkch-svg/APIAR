@@ -287,10 +287,18 @@ export function PostCard({
           )}
         </div>
       ) : (
-        <div className="w-full border-y border-white/[0.05] bg-[#18191E] px-5 py-9">
-          <p className="whitespace-pre-wrap text-[16px] leading-[1.45] font-normal text-white">
+        <div
+          onClick={handleImageTap}
+          className="relative w-full select-none border-y border-white/[0.06] bg-gradient-to-br from-[#171820] via-[#14151B] to-[#111218] px-5 py-8"
+        >
+          <p className="whitespace-pre-wrap text-[16px] leading-[1.5] font-normal tracking-[-0.01em] text-white/95">
             {post.body}
           </p>
+          {heartBurst && (
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+              <Heart className="h-16 w-16 animate-ping fill-white text-white opacity-90" />
+            </div>
+          )}
         </div>
       )}
 

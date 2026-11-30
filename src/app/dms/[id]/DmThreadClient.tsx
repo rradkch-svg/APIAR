@@ -264,9 +264,9 @@ export default function DmChatPage() {
 
   return (
     <AppShell hideBottomNav>
-      <div className="flex h-dvh flex-col bg-[#0D0E12]">
+      <div className="flex h-[calc(100dvh-38px)] flex-col bg-[#0D0E12]">
         {/* Clean Instagram DM Header */}
-        <header className="sticky top-0 z-20 flex h-[54px] items-center justify-between border-b border-white/[0.08] bg-[#0D0E12]/95 px-2.5 backdrop-blur-md">
+        <header className="sticky top-[38px] z-20 flex h-[54px] items-center justify-between border-b border-white/[0.08] bg-[#0D0E12]/95 px-2.5 backdrop-blur-md">
           <div className="flex min-w-0 items-center gap-2">
             <Link
               href="/dms"

@@ -69,8 +69,10 @@ export type MemoryExtractorOutput = z.infer<typeof memoryExtractorSchema>;
 
 export const botPostSchema = z.object({
   body: z.string().min(1).max(280),
-  image_prompt: z.string().max(260).optional(),
-  location_tag: z.string().max(80).optional(),
+  post_format: z.enum(["photo", "text"]).optional(),
+  photo_subject: z.enum(["scene", "selfie"]).optional(),
+  image_prompt: z.string().max(260).nullable().optional(),
+  location_tag: z.string().max(80).nullable().optional(),
   mood: z.enum(MOOD_VALUES).optional(),
 });
 
@@ -166,11 +168,13 @@ export const MEMORY_EXTRACTOR_JSON_SCHEMA = {
 
 export const BOT_POST_JSON_SCHEMA = {
   type: "object",
-  required: ["body", "image_prompt"],
+  required: ["body"],
   properties: {
     body: { type: "string", maxLength: 280 },
-    image_prompt: { type: "string", maxLength: 260 },
-    location_tag: { type: "string", maxLength: 80 },
+    post_format: { type: "string", enum: ["photo", "text"] },
+    photo_subject: { type: "string", enum: ["scene", "selfie"] },
+    image_prompt: { type: ["string", "null"], maxLength: 260 },
+    location_tag: { type: ["string", "null"], maxLength: 80 },
     mood: { type: "string", enum: [...MOOD_VALUES] },
   },
 } as const;

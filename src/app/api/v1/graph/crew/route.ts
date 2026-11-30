@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { dbQuery } from "@/lib/db/client";
 import { getActiveUser } from "@/lib/db/session";
 import { isPersonaOnline, type ActivitySchedule } from "@/lib/personas/metadata";
+import { getCampusClockSnapshot } from "@/lib/time/campus-clock";
 import { getMediaUnlockTier } from "@/lib/media/tiers";
 
 interface CrewPersonaRow {
@@ -121,9 +122,10 @@ export async function GET() {
       memoriesByPersona.set(m.persona_id, list);
     }
 
+    const clock = getCampusClockSnapshot(user.clock_offset_minutes ?? 0, user.current_day);
     const crew = personasRes.rows.map((p) => ({
       ...p,
-      is_online: isPersonaOnline(p.activity_schedule, user.current_slot),
+      is_online: isPersonaOnline(p.activity_schedule, clock.slot, clock.hour),
       media_tier: getMediaUnlockTier(p.affinity, p.romantic_tension),
       memories: (memoriesByPersona.get(p.id) || []).slice(0, 12),
       connections: edgesBySource.get(p.id) || [],
@@ -135,7 +137,7 @@ export async function GET() {
       total_personas: crew.length,
       total_edges: edgesRes.rows.length,
       current_day: user.current_day,
-      current_slot: user.current_slot,
+      current_slot: clock.slot,
     });
   } catch (err) {
     console.error("[GET /api/v1/graph/crew] error:", err);

@@ -250,7 +250,7 @@ export default function DmsInboxPage() {
   return (
     <AppShell>
       {/* Clean Instagram DM Inbox Header */}
-      <header className="sticky top-0 z-20 border-b border-white/[0.08] bg-[#0D0E12]/95 px-3 pt-2.5 pb-3 backdrop-blur-md">
+      <header className="sticky top-[38px] z-20 border-b border-white/[0.08] bg-[#0D0E12]/95 px-3 pt-2.5 pb-3 backdrop-blur-md">
         <div className="flex items-center justify-between">
           <Link
             href="/feed"

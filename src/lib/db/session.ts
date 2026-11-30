@@ -19,6 +19,7 @@ export interface UserRow {
   gold_balance: number;
   current_day: number;
   current_slot: TimeSlot;
+  clock_offset_minutes?: number;
   last_active_at: string;
   created_at: string;
 }

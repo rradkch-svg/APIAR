@@ -84,7 +84,7 @@ export default function ActivityPage() {
 
   return (
     <AppShell>
-      <header className="sticky top-0 z-20 flex h-[50px] items-center border-b border-white/[0.08] bg-[#0D0E12]/95 px-4 backdrop-blur-md">
+      <header className="sticky top-[38px] z-20 flex h-[50px] items-center border-b border-white/[0.08] bg-[#0D0E12]/95 px-4 backdrop-blur-md">
         <h1 className="text-[19px] font-bold tracking-[-0.02em] text-white">Activity</h1>
       </header>
 

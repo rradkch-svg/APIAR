@@ -250,6 +250,33 @@ export async function POST(
       );
     }
 
+    if (
+      messageType === "screenshot_alert" ||
+      output.affinity_delta <= -2 ||
+      output.new_mood === "annoyed" ||
+      output.new_mood === "jealous"
+    ) {
+      const reason =
+        messageType === "screenshot_alert"
+          ? "screenshot"
+          : output.affinity_delta <= -2
+            ? "negative_dm"
+            : "negative_dm";
+      void import("@/lib/workers/lazy-feed")
+        .then(({ createAutonomousBotPost }) =>
+          createAutonomousBotPost({
+            user,
+            persona,
+            recentReason: reason,
+            withCascade: false,
+          })
+        )
+        .then((created) => {
+          if (created) emitRealtimeEvent(user.id, "world:update", { reason: "reactive_bot_post" });
+        })
+        .catch(() => {});
+    }
+
     const deliveryPromise = deliverPersonaTurnBubbles({
       userId: user.id,
       persona,

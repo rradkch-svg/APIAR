@@ -31,6 +31,7 @@ export async function runMigrationsAndSeed(forceReseed = false): Promise<{
 
   // Safe idempotent column upgrades for existing local PGlite / Postgres databases
   await dbExec(`
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS clock_offset_minutes INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE user_persona_state ALTER COLUMN affinity SET DEFAULT 0;
     ALTER TABLE user_persona_state ALTER COLUMN trust SET DEFAULT 0;
     ALTER TABLE user_persona_state ADD COLUMN IF NOT EXISTS user_follows BOOLEAN NOT NULL DEFAULT FALSE;

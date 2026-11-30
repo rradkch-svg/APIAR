@@ -84,7 +84,7 @@ function CrewContent() {
   return (
     <AppShell>
       {/* Top Search & Clean Segmented Switcher */}
-      <header className="sticky top-0 z-20 space-y-2.5 border-b border-white/[0.08] bg-[#0D0E12]/95 px-4 pt-3 pb-3 backdrop-blur-md">
+      <header className="sticky top-[38px] z-20 space-y-2.5 border-b border-white/[0.08] bg-[#0D0E12]/95 px-4 pt-3 pb-3 backdrop-blur-md">
         <div className="relative">
           <Search className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-[#8E8E93]" />
           <input

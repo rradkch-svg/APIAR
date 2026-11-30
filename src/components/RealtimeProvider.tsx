@@ -19,6 +19,7 @@ export interface MePayload {
     plan_tier: "free" | "pro";
     current_day: number;
     current_slot: "morning" | "afternoon" | "evening" | "late_night";
+    clock_offset_minutes?: number;
   } | null;
   needs_onboarding: boolean;
   followers_count?: number;
@@ -227,7 +228,7 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
         onMouseLeave={() => {
           toastHoverRef.current = false;
         }}
-        className="pointer-events-none fixed top-3 left-1/2 z-50 flex w-full max-w-[420px] -translate-x-1/2 flex-col gap-2 px-3"
+        className="pointer-events-none fixed top-[44px] left-1/2 z-50 flex w-full max-w-[420px] -translate-x-1/2 flex-col gap-2 px-3"
       >
         {toasts.map((t) => (
           <div

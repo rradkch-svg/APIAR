@@ -340,7 +340,7 @@ export default function FeedPage() {
   return (
     <AppShell>
       {/* Native Instagram Header: Vela Logo Left + Paper-Plane DMs Right */}
-      <header className="sticky top-0 z-20 flex h-[50px] items-center justify-between border-b border-white/[0.08] bg-[#0D0E12]/95 px-4 backdrop-blur-md">
+      <header className="sticky top-[38px] z-20 flex h-[50px] items-center justify-between border-b border-white/[0.08] bg-[#0D0E12]/95 px-4 backdrop-blur-md">
         <Link href="/feed" aria-label="Vela Home">
           <VelaLogo size="sm" />
         </Link>

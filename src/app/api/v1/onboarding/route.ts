@@ -13,12 +13,14 @@ import {
   createAutonomousBotPost,
   refreshCampusStoriesAndNotes,
 } from "@/lib/workers/lazy-feed";
+import { getSlotFromHour } from "@/lib/time/campus-clock";
 
 const onboardingSchema = z.object({
   display_name: z.string().trim().min(2).max(80),
   handle: z.string().trim().min(2).max(32),
   bio: z.string().trim().max(240).optional().default(""),
   context_tag: z.string().trim().min(2).max(40).optional().default("undergrad"),
+  client_hour: z.number().int().min(0).max(23).optional(),
 });
 
 export async function POST(req: Request) {
@@ -47,12 +49,15 @@ export async function POST(req: Request) {
       ? `${cleanHandle.slice(0, 26)}${Math.floor(100 + Math.random() * 899)}`
       : cleanHandle;
 
+    const initialHour = parsed.data.client_hour ?? new Date().getHours();
+    const initialSlot = getSlotFromHour(initialHour);
+
     const user = await dbQueryOne<UserRow>(
       `INSERT INTO users (
-        handle, display_name, bio, context_tag, energy, max_energy, current_day, current_slot
-      ) VALUES ($1, $2, $3, $4, 20, 20, 1, 'afternoon')
+        handle, display_name, bio, context_tag, energy, max_energy, current_day, current_slot, clock_offset_minutes
+      ) VALUES ($1, $2, $3, $4, 20, 20, 1, $5, 0)
       RETURNING *`,
-      [finalHandle, parsed.data.display_name, parsed.data.bio, parsed.data.context_tag]
+      [finalHandle, parsed.data.display_name, parsed.data.bio, parsed.data.context_tag, initialSlot]
     );
 
     if (!user) {
@@ -76,16 +81,17 @@ export async function POST(req: Request) {
       );
     }
 
-    // Seed 5 authentic photorealistic campus posts from existing students (campus life happens
-    // independently of the new student arriving!) + natural bot-to-bot campus comments.
+    // Seed 6 authentic campus posts (4 photo posts + 2 text-only campus posts, all faithful to the current clock!)
     const starterPosters = await dbQuery<PersonaRow>(
-      "SELECT * FROM personas WHERE id IN ('chloe', 'theo', 'bella', 'lucas', 'maya') ORDER BY id"
+      "SELECT * FROM personas WHERE id IN ('chloe', 'theo', 'bella', 'lucas', 'maya', 'nina') ORDER BY id"
     );
+    const textOnlyIds = new Set(["nina", "lucas"]);
     const createdPosts = await Promise.all(
       starterPosters.rows.map((bot) =>
         createAutonomousBotPost({
           user,
           persona: bot,
+          forceFormat: textOnlyIds.has(bot.id) ? "text" : "photo",
           withCascade: false,
         })
       )

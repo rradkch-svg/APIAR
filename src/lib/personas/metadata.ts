@@ -188,9 +188,20 @@ export function getInitialThought(personaId: string, affinity: number): string {
 
 export function isPersonaOnline(
   schedule: ActivitySchedule | Record<string, unknown> | null | undefined,
-  currentSlot: TimeSlot = "afternoon"
+  currentSlot: TimeSlot = "afternoon",
+  currentHour?: number
 ): boolean {
   if (!schedule || typeof schedule !== "object") return true;
+  if (typeof currentHour === "number" && Number.isFinite(currentHour)) {
+    const h = ((Math.floor(currentHour) % 24) + 24) % 24;
+    const peak = (schedule as ActivitySchedule).peak_hours;
+    if (Array.isArray(peak) && peak.length === 2) {
+      const start = ((Math.floor(Number(peak[0])) % 24) + 24) % 24;
+      const end = ((Math.floor(Number(peak[1])) % 24) + 24) % 24;
+      if (start <= end) return h >= start && h <= end;
+      return h >= start || h <= end;
+    }
+  }
   const slots = (schedule as ActivitySchedule).active_slots;
   if (Array.isArray(slots) && slots.length > 0) {
     return slots.includes(currentSlot);

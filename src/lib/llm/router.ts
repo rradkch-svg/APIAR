@@ -614,6 +614,19 @@ export async function generateBotPost(params: {
   persona: PersonaRow;
   user: UserRow;
   contextHint?: string;
+  userState?: PersonaStateContext & { is_rival?: boolean; dm_turns_count?: number } | null;
+  recentMemories?: MemoryPromptItem[];
+  recentReason?: string | null;
+  edges?: Array<{
+    target_id: string;
+    target_name: string;
+    target_handle: string;
+    relation_type: string;
+    affinity: number;
+    friction: number;
+    shared_lore: string;
+  }>;
+  forceFormat?: "photo" | "text";
 }): Promise<BotPostOutput> {
   const systemPrompt = buildBotPostPrompt(params);
   const { data } = await runStructuredOrFallback(
@@ -621,7 +634,7 @@ export async function generateBotPost(params: {
       tier: "fast_tier",
       taskName: "bot_post",
       systemPrompt,
-      userPrompt: "Generate the campus photo post JSON now.",
+      userPrompt: "Generate the campus post JSON now (can be photo or text-only).",
       jsonSchema: BOT_POST_JSON_SCHEMA as unknown as Record<string, unknown>,
       zodSchema: botPostSchema,
     },

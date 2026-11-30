@@ -141,7 +141,7 @@ export default function ProfilePage() {
   return (
     <AppShell>
       {/* Profile Header */}
-      <header className="sticky top-0 z-20 flex h-[50px] items-center justify-between border-b border-white/[0.08] bg-[#0D0E12]/95 px-4 backdrop-blur-md">
+      <header className="sticky top-[38px] z-20 flex h-[50px] items-center justify-between border-b border-white/[0.08] bg-[#0D0E12]/95 px-4 backdrop-blur-md">
         <div className="flex items-center gap-1">
           <h1 className="text-[18px] font-bold tracking-[-0.02em] text-white">{username}</h1>
           <ChevronDown className="h-4 w-4 text-white" />

@@ -4,6 +4,7 @@ import React, { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useRealtime } from "@/components/RealtimeProvider";
 import { VelaLogo } from "@/components/VelaLogo";
+import { IosStatusBar } from "@/components/IosStatusBar";
 
 const CONTEXT_TAGS = [
   { id: "undergrad", label: "Freshman" },
@@ -48,6 +49,7 @@ export default function OnboardingPage() {
           handle: handle.trim(),
           bio: bio.trim(),
           context_tag: contextTag,
+          client_hour: new Date().getHours(),
         }),
       });
       const data = await res.json();
@@ -65,7 +67,9 @@ export default function OnboardingPage() {
   };
 
   return (
-    <div className="mx-auto flex min-h-dvh w-full max-w-[430px] flex-col justify-between border-x border-white/[0.08] bg-[#0D0E12] px-6 py-12">
+    <div className="mx-auto flex min-h-dvh w-full max-w-[430px] flex-col border-x border-white/[0.08] bg-[#0D0E12]">
+      <IosStatusBar />
+      <div className="flex flex-1 flex-col justify-between px-6 py-10">
       <div>
         <VelaLogo size="lg" />
         <h1 className="mt-5 text-[24px] font-bold leading-tight tracking-[-0.02em] text-white">
@@ -176,6 +180,7 @@ export default function OnboardingPage() {
       <p className="mt-8 text-center text-[12px] text-[#8E8E93]">
         Connect live AI keys (LLM, Photos &amp; Voices) anytime in Profile Settings.
       </p>
+      </div>
     </div>
   );
 }

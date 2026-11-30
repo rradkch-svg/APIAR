@@ -302,7 +302,7 @@ export default function SettingsPage() {
 
   return (
     <AppShell>
-      <header className="sticky top-0 z-20 flex h-[50px] items-center justify-between border-b border-white/[0.08] bg-[#0D0E12]/95 px-3 backdrop-blur-md">
+      <header className="sticky top-[38px] z-20 flex h-[50px] items-center justify-between border-b border-white/[0.08] bg-[#0D0E12]/95 px-3 backdrop-blur-md">
         <Link href="/profile" className="flex items-center gap-0.5 text-[15px] text-[#5E5CE6]">
           <ChevronLeft className="h-5 w-5" />
           <span>Profile</span>

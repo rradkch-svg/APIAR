@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { dbQuery, dbQueryOne } from "@/lib/db/client";
 import { getActiveUser } from "@/lib/db/session";
 import { isPersonaOnline, type PersonaRow } from "@/lib/personas/metadata";
+import { getCampusClockSnapshot } from "@/lib/time/campus-clock";
 import { getMediaUnlockTier } from "@/lib/media/tiers";
 import type { PersistedDmRow } from "@/lib/workers/deliver";
 import type { WorldEventRow } from "@/lib/workers/director";
@@ -102,6 +103,7 @@ export async function GET(
       last_interaction_at: null,
     };
 
+    const clock = getCampusClockSnapshot(user.clock_offset_minutes ?? 0, user.current_day);
     return NextResponse.json({
       persona: {
         id: persona.id,
@@ -116,7 +118,7 @@ export async function GET(
         voice_profile: persona.voice_profile,
         visual_anchor: persona.visual_anchor,
         typing_style: persona.typing_style,
-        is_online: isPersonaOnline(persona.activity_schedule, user.current_slot),
+        is_online: isPersonaOnline(persona.activity_schedule, clock.slot, clock.hour),
       },
       state: currentState,
       media_tier: getMediaUnlockTier(currentState.affinity, currentState.romantic_tension),
@@ -124,7 +126,7 @@ export async function GET(
       world_events: worldEventsRes.rows,
       memories: memoriesRes.rows,
       current_day: user.current_day,
-      current_slot: user.current_slot,
+      current_slot: clock.slot,
     });
   } catch (err) {
     console.error("[GET /api/v1/dms/[persona_id]] error:", err);
